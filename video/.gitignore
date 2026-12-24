@@ -1,0 +1,7 @@
+__pycache__/
+*.mp4
+*.mov
+*.MOV
+*.MP4
+.env*
+.dev.vars*
