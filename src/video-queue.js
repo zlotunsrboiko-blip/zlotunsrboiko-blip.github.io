@@ -99,6 +99,9 @@ export class VideoQueue {
     this.sql('CREATE TABLE IF NOT EXISTS bootstrap_proofs (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS bridge_delivery (id INTEGER PRIMARY KEY, mode TEXT NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, text TEXT NOT NULL)');
+    if(![...this.sql('PRAGMA table_info(notifications)')].some(c=>c.name==='statusKey'))
+      this.sql('ALTER TABLE notifications ADD COLUMN statusKey TEXT');
+    this.sql('CREATE TABLE IF NOT EXISTS telegram_status_messages (owner TEXT NOT NULL, statusKey TEXT NOT NULL, messageId INTEGER NOT NULL, PRIMARY KEY(owner,statusKey))');
     this.sql('CREATE INDEX IF NOT EXISTS queue_status ON clips(status,createdAt)');
     this.sql('CREATE TABLE IF NOT EXISTS inserts (owner TEXT PRIMARY KEY, message INTEGER, file TEXT)');
     this.sql('CREATE TABLE IF NOT EXISTS leases (id INTEGER PRIMARY KEY, nonce TEXT, expires INTEGER, attempts INTEGER, previewKey TEXT)');
@@ -144,10 +147,12 @@ export class VideoQueue {
     return false;
   }
 
-  async notify(owner,text) {
+  statusKey(j) { return j.groupKey?.startsWith('g:')?j.groupKey:'job:'+j.id; }
+
+  async notify(owner,text,statusKey=null) {
     // Successful render is durable before notification. Telegram failures never destroy a result.
     if (telegramPollMode(this.env)) {
-      this.sql('INSERT INTO notifications(owner,text) VALUES(?,?)',owner,text);
+      this.sql('INSERT INTO notifications(owner,text,statusKey) VALUES(?,?,?)',owner,text,statusKey);
       return;
     }
     try { await this.telegram('sendMessage',{chat_id:owner,text}); } catch {}
@@ -217,13 +222,19 @@ export class VideoQueue {
     if(path==='/notifications'&&req.method==='GET'){
       const owners=this.ownerIds();
       const slots=owners.map(()=>'?').join(',');
-      return Response.json(owners.length?[...this.sql(`SELECT id,owner,text FROM notifications WHERE owner IN (${slots}) ORDER BY id LIMIT 20`,...owners)]:[],
+      return Response.json(owners.length?[...this.sql(`SELECT n.id,n.owner,n.text,n.statusKey,m.messageId FROM notifications n LEFT JOIN telegram_status_messages m
+        ON n.owner=m.owner AND n.statusKey=m.statusKey WHERE n.owner IN (${slots}) ORDER BY n.id LIMIT 20`,...owners)]:[],
         {headers:{'Cache-Control':'no-store'}});
     }
     const match=/^\/notifications\/(\d{1,16})\/ack$/.exec(path);
     if(match&&req.method==='POST'){
-      const [row]=this.sql('SELECT owner FROM notifications WHERE id=?',match[1]);
-      if(row&&this.ownerIds().includes(row.owner))this.sql('DELETE FROM notifications WHERE id=?',match[1]);
+      const [row]=this.sql('SELECT owner,statusKey FROM notifications WHERE id=?',match[1]);
+      if(row&&this.ownerIds().includes(row.owner)){
+        let ack={};try{const raw=await req.text();if(raw)ack=JSON.parse(raw);}catch{return empty(400);}
+        if(ack.messageId!=null&&(!Number.isSafeInteger(ack.messageId)||ack.messageId<=0))return empty(422);
+        if(row.statusKey&&ack.messageId)this.sql('INSERT OR REPLACE INTO telegram_status_messages VALUES(?,?,?)',row.owner,row.statusKey,ack.messageId);
+        this.sql('DELETE FROM notifications WHERE id=?',match[1]);
+      }
       return empty(204);
     }
     return empty(404);
@@ -323,7 +334,9 @@ export class VideoQueue {
     let message='#'+j.id+' '+j.name+': '+this.label({...j,status,progress});
     if (code) message+=' — '+errorText(code);
     if (status==='ready') message+=j.isInsert?' — вставка установлена.':' — в разделе «Реклама».';
-    await this.notify(j.owner,message+this.summary(j));
+    await this.notify(j.owner,message+this.summary(j),this.statusKey(j));
+    // Keep an explicit per-file failure reason in a batch even after the batch card advances.
+    if(status==='failed'&&j.groupKey?.startsWith('g:'))await this.notify(j.owner,message);
   }
 
   async fetch(req) {
@@ -472,7 +485,7 @@ export class VideoQueue {
         ON CONFLICT(id) DO UPDATE SET nonce=excluded.nonce,expires=excluded.expires,attempts=leases.attempts+1`,job.id,nonce,expires);
       this.sql("UPDATE clips SET status='processing',progress=MAX(progress,10) WHERE id=?",job.id);
       this.recordStage(job.id,'claimed');
-      await this.notify(job.owner,'#'+job.id+' '+job.name+': обработка началась · '+Math.max(job.progress,10)+'%.'+this.summary(job));
+      await this.notify(job.owner,'#'+job.id+' '+job.name+': обработка началась · '+Math.max(job.progress,10)+'%.'+this.summary(job),this.statusKey(job));
       return Response.json({id:job.id,lease:nonce,insert:!!job.isInsert});
     }
     return new Response(null,{status:204});
@@ -520,7 +533,7 @@ export class VideoQueue {
         this.sql("UPDATE clips SET status='queued',progress=0 WHERE id=? AND status='processing'",id);
         this.sql('UPDATE leases SET expires=0 WHERE id=? AND nonce=?',id,nonce);
         this.recordStage(id,'retry_wait');
-        await this.notify(job.owner,'Повтор обработки #'+id+': соединение прервалось, следующая попытка '+(current.attempts+1)+'/3.');
+        await this.notify(job.owner,'Повтор обработки #'+id+': соединение прервалось, следующая попытка '+(current.attempts+1)+'/3.',this.statusKey(job));
         return empty(204);
       }
       if (action==='failed') {
@@ -532,7 +545,7 @@ export class VideoQueue {
       if (value.percent>job.progress) {
         this.sql("UPDATE clips SET progress=? WHERE id=? AND status='processing'",value.percent,id);
         this.recordStage(id,({25:'inputs_downloaded',50:'validated',80:'encoded',95:'uploading'})[value.percent]);
-        await this.notify(job.owner,'#'+id+' '+job.name+': '+value.percent+'% (этапы обработки).'+this.summary(job));
+        await this.notify(job.owner,'#'+id+' '+job.name+': '+value.percent+'% (этапы обработки).'+this.summary(job),this.statusKey(job));
       }
       return empty(204);
     }

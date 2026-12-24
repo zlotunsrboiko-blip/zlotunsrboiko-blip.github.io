@@ -175,12 +175,34 @@ class PollBridge:
     def notifications(self):
         status,body=self.request('/notifications',method='GET')
         if status!=200:raise ValueError('Worker notifications unavailable')
+        known={}
         for row in json.loads(body):
             id,owner,text=row.get('id'),row.get('owner'),row.get('text')
+            key=row.get('statusKey')
             if not isinstance(id,int) or id<=0 or not re.fullmatch(r'[1-9]\d{0,15}',str(owner)) or not isinstance(text,str):
                 raise ValueError('Invalid notification')
-            self.telegram.rpc('sendMessage',{'chat_id':owner,'text':text[:4096]})
-            status,_=self.request('/notifications/'+str(id)+'/ack')
+            if key is not None and not re.fullmatch(r'(?:job|g):[0-9]{1,32}',str(key)):raise ValueError('Invalid status key')
+            route=(str(owner),key)
+            message_id=known.get(route,row.get('messageId')) if key else None
+            if message_id is not None and (not isinstance(message_id,int) or message_id<=0):raise ValueError('Invalid status message ID')
+            if key and message_id:
+                try:
+                    self.telegram.rpc('editMessageText',{'chat_id':owner,'message_id':message_id,'text':text[:4096]})
+                except urllib.error.HTTPError as error:
+                    if error.code!=400:raise
+                    try:description=str(json.loads(error.read(4096)).get('description','')).lower()
+                    except Exception:raise error
+                    if 'message is not modified' not in description:
+                        if not any(flag in description for flag in ('message to edit not found','message can\'t be edited','message cannot be edited')):
+                            raise error
+                        message_id=None
+            if not key or not message_id:
+                sent=self.telegram.rpc('sendMessage',{'chat_id':owner,'text':text[:4096]})
+                if key:
+                    message_id=sent.get('message_id') if isinstance(sent,dict) else None
+                    if not isinstance(message_id,int) or message_id<=0:raise ValueError('Telegram status ID unavailable')
+            if key:known[route]=message_id
+            status,_=self.request('/notifications/'+str(id)+'/ack',{'messageId':message_id} if key else None)
             if status!=204:raise ValueError('Notification not acknowledged')
 
     def iterate(self):

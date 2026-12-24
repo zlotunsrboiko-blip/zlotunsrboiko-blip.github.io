@@ -73,8 +73,11 @@ export async function videoTelegramPoll(req,env,equalSecret,readJson) {
     if((await service.fetch('https://video/poll/poll-state')).status!==204)return denied(409);
     return forwardUpdate(service,await readJson(req));
   }
-  if ((['/ready','/prepare-webhook','/confirm-webhook','/restore-poll'].includes(path)&&req.method==='POST') || (path==='/notifications'&&req.method==='GET') ||
-      (/^\/notifications\/\d{1,16}\/ack$/.test(path)&&req.method==='POST'))
+  if(/^\/notifications\/\d{1,16}\/ack$/.test(path)&&req.method==='POST'){
+    const ack=req.body&&req.headers.get('Content-Type')?.startsWith('application/json') ? await readJson(req) : {};
+    return service.fetch('https://video/poll'+path,{method:'POST',body:JSON.stringify(ack)});
+  }
+  if ((['/ready','/prepare-webhook','/confirm-webhook','/restore-poll'].includes(path)&&req.method==='POST') || (path==='/notifications'&&req.method==='GET'))
     return service.fetch('https://video/poll'+path,{method:req.method});
   return denied(404);
 }

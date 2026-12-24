@@ -451,3 +451,27 @@ test('renderer diagnostics is read-only and private; retry of owned active lease
   assert.equal((await read()).insertConfigured,true);
   assert.equal((await (await req('/diagnostics','GET')).json()).active.length,0);
 });
+
+test('one Telegram status message per job or batch; acknowledged message IDs survive notifier restarts',async t=>{
+  const {pollCredential}=await import('../src/marketing.js');
+  const {env,queue}=fixture(t,{VIDEO_TELEGRAM_MODE:'poll',VIDEO_RENDERER_MODE:'pull',VIDEO_RENDERER_SECRET:'separate-renderer-key-32-chars-or-more'});
+  const auth=await pollCredential(env.VIDEO_BOT_TOKEN);
+  const poll=(path,method='POST',data)=>worker.fetch(new Request(root+'/internal/telegram-poll'+path,{
+    method,headers:{Authorization:'Bearer '+auth,...(data?{'Content-Type':'application/json'}:{})},...(data?{body:JSON.stringify(data)}:{})
+  }),env);
+  await queue.notify('7','25%','job:8');
+  await queue.notify('7','50%','job:8');
+  await queue.notify('7','Ошибка отдельного файла');
+  const rows=await (await poll('/notifications','GET')).json();
+  assert.equal(rows[0].statusKey,'job:8');assert.equal(rows[0].messageId,null);
+  assert.equal((await poll('/notifications/'+rows[0].id+'/ack','POST',{messageId:0})).status,422);
+  assert.equal((await poll('/notifications/'+rows[0].id+'/ack','POST',{messageId:789})).status,204);
+  const remaining=await (await poll('/notifications','GET')).json();
+  assert.equal(remaining[0].statusKey,'job:8');assert.equal(remaining[0].messageId,789);
+  assert.equal(remaining[1].statusKey,null);assert.equal(remaining[1].messageId,null);
+  await poll('/notifications/'+remaining[0].id+'/ack','POST',{messageId:789});
+  await queue.notify('7','100% готово','job:8');
+  const final=await (await poll('/notifications','GET')).json();
+  assert.equal(final.at(-1).messageId,789);
+  assert.equal(final.at(-1).statusKey,'job:8');
+});
