@@ -13,6 +13,56 @@
 @media(max-width:380px){.supplier-wallets{grid-template-columns:1fr}.wallet-amount{font-size:21px}.category-grid{grid-template-columns:1fr}.pool-multifilters{flex-wrap:wrap}.checkbox-filter{flex:1 1 100%}}
 .category-product{font-size:12px;line-height:1.45;margin:-6px 0 10px;overflow-wrap:anywhere;color:#545d6a}
 .stock-sync-settings{border:1px solid var(--border);border-radius:12px;padding:14px;background:#f8fafc}.stock-sync-settings>summary{font-weight:650;cursor:pointer}.stock-sync-settings .stack-form{margin-top:14px}.stock-summary{background:#f1f5f9;border-radius:7px;padding:8px;margin:8px 0 0;font-size:11px}
+
+/* Warm, Yandex-inspired sales workspace. Marketing keeps its independent dark treatment. */
+body:not(.marketing-mode){
+  --ink:#27251f;--muted:#706b5f;--border:#e9e3d6;--yellow:#ffd23d;
+  color:var(--ink);background:#f7f5ef;min-height:100vh;
+  font-variant-numeric:tabular-nums;
+}
+html:has(body:not(.marketing-mode)){background:#f7f5ef}
+body:not(.marketing-mode) .topbar{background:#fffcf5;border-bottom-color:#e9e3d6;padding-block:17px}
+body:not(.marketing-mode) .brand{font-weight:690;letter-spacing:-.3px}
+body:not(.marketing-mode) .brand-icon{background:linear-gradient(145deg,#ffe374,#ffca28);border-radius:13px;color:#2d2819;box-shadow:0 3px 9px #bd8a1520}
+body:not(.marketing-mode) .brand small{color:#797365;letter-spacing:0}
+body:not(.marketing-mode) main{max-width:1260px}
+body:not(.marketing-mode) .tabs{gap:5px;border:1px solid #e8e1d3;background:#fffdf7;margin:24px 0 34px;padding:5px;border-radius:16px;box-shadow:0 3px 12px #29211b05;align-items:center}
+body:not(.marketing-mode) .tab{padding:9px 16px;min-height:44px;border:0;border-radius:11px;transition:background .16s ease,color .16s ease;font-size:14px;flex-shrink:0}
+body:not(.marketing-mode) .tab.active{background:#ffdf72;color:#292515;box-shadow:inset 0 0 0 1px #e9bd42}
+body:not(.marketing-mode) .tab:hover:not(.active){background:#f6f1e4;color:#393226}
+body:not(.marketing-mode) .page-head h1{font-size:clamp(28px,4vw,36px);font-weight:650;letter-spacing:-1.3px}
+body:not(.marketing-mode) .eyebrow{color:#927026;font-size:10px;letter-spacing:1.55px}
+body:not(.marketing-mode) .card,body:not(.marketing-mode) .supplier-wallet,body:not(.marketing-mode) .pool-guide{background:#fffcf7;border:1px solid var(--border);border-radius:18px;box-shadow:0 4px 16px #3a2a1707}
+body:not(.marketing-mode) .category-card,body:not(.marketing-mode) .supplier-wallet{border-radius:15px}
+body:not(.marketing-mode) .order-head,body:not(.marketing-mode) .conversation-head{background:#fffaf0}
+body:not(.marketing-mode) .history-footer,body:not(.marketing-mode) .messages{background:#f9f6ee}
+body:not(.marketing-mode) .button{background:#fffdf8;border-color:#e2d9c7;border-radius:12px;transition:background .15s ease,transform .15s ease,border-color .15s ease}
+body:not(.marketing-mode) .button:hover:not(:disabled){background:#f7ecd5;border-color:#d9c69e}
+body:not(.marketing-mode) .button:active:not(:disabled){transform:scale(.975)}
+body:not(.marketing-mode) .button.primary{color:#2c2313;background:#ffd23d;border-color:#f5c536;box-shadow:0 3px 7px #b58b1f1b}
+body:not(.marketing-mode) .button.primary:hover:not(:disabled){background:#ffc924}
+body:not(.marketing-mode) .button.quiet{background:transparent;border-color:transparent}
+body:not(.marketing-mode) #marketing-toggle{background:#fff0b3;border-color:#edcf72;color:#5a4616}
+body:not(.marketing-mode) input:not([type=checkbox]),body:not(.marketing-mode) textarea,body:not(.marketing-mode) select{background:#fffefb;border-color:#e0d9cb;border-radius:11px}
+body:not(.marketing-mode) input:focus,body:not(.marketing-mode) textarea:focus,body:not(.marketing-mode) select:focus{border-color:#c49d2c;box-shadow:0 0 0 3px #ffd23d35}
+body:not(.marketing-mode) .chat-row{background:#fffdf8}
+body:not(.marketing-mode) .chat-row:hover,body:not(.marketing-mode) .chat-row.selected{background:#fff1b7}
+body:not(.marketing-mode) .message{background:#fffdf8}
+body:not(.marketing-mode) .message.mine{background:#fff0b6;border-color:#efda9c}
+body:not(.marketing-mode) .badge{border-radius:7px}
+body:not(.marketing-mode) .table-scroll{background:#fffcf7;border-color:var(--border);border-radius:14px}
+body:not(.marketing-mode) .data-table th{background:#f6f0e2}
+body:not(.marketing-mode) .data-table td,body:not(.marketing-mode) .data-table th{border-color:#eee7db}
+body:not(.marketing-mode) .data-table tbody tr:hover{background:#fff9e6}
+body:not(.marketing-mode) .checkbox-filter summary,body:not(.marketing-mode) .checkbox-filter-options{background:#fffdf8;border-color:#e0d9cb}
+body:not(.marketing-mode) .checkbox-filter-options .check:hover{background:#fff4d5}
+body:not(.marketing-mode) .editor-dialog{background:#fffdf8;color:var(--ink);border:1px solid #e8decb;border-radius:21px}
+body:not(.marketing-mode) .secret-block,body:not(.marketing-mode) .pool-guide code{background:#f7f1e4}
+body:not(.marketing-mode) .login{background:#fffcf7;border-radius:23px}
+body:not(.marketing-mode) .panel:not([hidden])>.page-head{animation:sales-enter .22s cubic-bezier(.16,1,.3,1) both}
+@keyframes sales-enter{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+@media(max-width:760px){body:not(.marketing-mode) .topbar{padding-block:12px;flex-wrap:wrap}body:not(.marketing-mode) .tabs{gap:3px;margin:16px 0 24px}body:not(.marketing-mode) .tab{padding:8px 11px;font-size:13px}body:not(.marketing-mode) .account{gap:6px}body:not(.marketing-mode) .account .button{padding-inline:10px}}
+@media(prefers-reduced-motion:reduce){body:not(.marketing-mode) .panel:not([hidden])>.page-head{animation:none}body:not(.marketing-mode) .button,body:not(.marketing-mode) .tab{transition:none}}
 </style></head>
 <body>
   <div id="demo-banner" class="demo-banner" hidden>Демонстрация · вымышленные заказы · отправки не уходят в Маркет</div>
