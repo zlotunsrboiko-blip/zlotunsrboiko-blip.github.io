@@ -19,7 +19,9 @@ const errorText = code => Object.hasOwn(ERROR_TEXT,code) ? ERROR_TEXT[code] : ER
 const WEBHOOK_URL='https://digital-goods-service.zlotunsr-boiko.workers.dev/webhooks/marketing/telegram';
 // Public key only, pinned for the explicitly authorized short-lived cloud bootstrap.
 // The corresponding private key is not in this repository or Cloudflare.
-const BOOTSTRAP_SPKI='MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmIcGY8osGpT1t9QK5suwLPJ1cvUby3c+TCvwmpaGJzByNveJWXhIrPibdJH2m5JygoiwJdaH/XivZa2SrWWsetOax6RO+kmqcbOzCGKtmamVhS8UCqaKV1jjYrUCngg8nK7XcnmRCi/F71DS+2CM87M6pHwrYTQG00aNBhmwwoPKQ2aPuW68khnF+Jl2+Ihsy8nQrEJjUn5zcAKSI3PauLJHuwJCIpquNUm3Ye2x34y/+a+NoEdHU76DTVh05nsJ+RCKFyLN6LRO5zcJKfvKEP5KNPb0+jsh3WltPzDLIfDA5PMkbNBnuF8A09kKOAoJhcfrs4+1Xe7GeyNXYD5y2QIDAQAB';
+const BOOTSTRAP_SPKI='MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAupqT9/SsQzly4IhfeKEqqczJM67uHpdfg6SlwUhCnsfYdiCGscl8MUL0IU+bcJvgTAvWdUKOgQBbg8tpLVP4KU55Atx/QRFHVdBz9p+NfmeQ1hln2B0pljmVM9OBej0tNlv5qJTAQMoxRqVASKf66aSSCwn6XWKnc1ri++e0bN7Ii867Tu5uIRNVvULryz3ReERtobm6Ab/F041+Yk6bXdzKmr3qruyFqxhYANTk80jDcUtRChefB1QkTTuiPdQretvrj00FRuO6zAQWM+dGIkKfHnN73IttJMj6T4iE9GXHb2A8hwwWTq2eoo1E8rqwa5A5FaSDK5Zl0eXziPo19QIDAQAB';
+const BOOTSTRAP_GENERATION='recovery-v2';
+const RECOVERY_DOMAIN='ZlotunVideoStudio/renderer-recovery/v2';
 export async function encryptBotToken(token,spki=BOOTSTRAP_SPKI) {
   const bytes=Uint8Array.from(atob(spki),n=>n.charCodeAt(0));
   const key=await crypto.subtle.importKey('spki',bytes,{name:'RSA-OAEP',hash:'SHA-256'},false,['encrypt']);
@@ -27,6 +29,17 @@ export async function encryptBotToken(token,spki=BOOTSTRAP_SPKI) {
   return btoa(String.fromCharCode(...ciphertext));
 }
 
+export async function verifyBootstrapProof(input,spki=BOOTSTRAP_SPKI,now=Date.now()) {
+  if(!Number.isSafeInteger(input?.timestamp)||Math.abs(now-input.timestamp)>60000||
+    !/^[a-f0-9]{32}$/.test(input?.nonce||'')||!/^[-A-Za-z0-9+/]{342}==$/.test(input?.signature||''))return false;
+  try {
+    const key=await crypto.subtle.importKey('spki',Uint8Array.from(atob(spki),n=>n.charCodeAt(0)),
+      {name:'RSA-PSS',hash:'SHA-256'},false,['verify']);
+    const sig=Uint8Array.from(atob(input.signature),n=>n.charCodeAt(0));
+    const message=new TextEncoder().encode(RECOVERY_DOMAIN+'\n'+input.timestamp+'\n'+input.nonce);
+    return await crypto.subtle.verify({name:'RSA-PSS',saltLength:32},key,sig,message);
+  }catch{return false;}
+}
 const ignored=()=>new Response(null,{status:204});
 const TG_FAILURES=Object.freeze({
   timeout:'Telegram не ответил за отведённое время. Повторите попытку.',
@@ -81,6 +94,9 @@ export class VideoQueue {
     this.sql('CREATE TABLE IF NOT EXISTS commands (id INTEGER PRIMARY KEY)');
     this.sql('CREATE TABLE IF NOT EXISTS insert_mode (owner TEXT PRIMARY KEY, expires INTEGER NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS poller_state (id INTEGER PRIMARY KEY, lastSeen INTEGER NOT NULL, bootstrapped INTEGER NOT NULL)');
+    this.sql('CREATE TABLE IF NOT EXISTS bootstrap_generations (generation TEXT PRIMARY KEY, completed INTEGER NOT NULL)');
+    this.sql('CREATE TABLE IF NOT EXISTS bootstrap_proofs (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL)');
+    this.sql('CREATE TABLE IF NOT EXISTS bridge_delivery (id INTEGER PRIMARY KEY, mode TEXT NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, text TEXT NOT NULL)');
     this.sql('CREATE INDEX IF NOT EXISTS queue_status ON clips(status,createdAt)');
     this.sql('CREATE TABLE IF NOT EXISTS inserts (owner TEXT PRIMARY KEY, message INTEGER, file TEXT)');
@@ -140,18 +156,60 @@ export class VideoQueue {
     return !!row&&row.lastSeen>Date.now()-90000;
   }
 
+  bridgeMode() {
+    return [...this.sql('SELECT mode FROM bridge_delivery WHERE id=1')][0]?.mode||'poll';
+  }
+
+  bootstrapClosed() {
+    return [...this.sql('SELECT 1 FROM bootstrap_generations WHERE generation=? AND completed=1',BOOTSTRAP_GENERATION)].length>0;
+  }
+  closeBootstrap() {
+    this.sql('INSERT OR REPLACE INTO bootstrap_generations VALUES(?,1)',BOOTSTRAP_GENERATION);
+    this.sql('DELETE FROM bootstrap_proofs');
+  }
+
   async poll(req,path) {
     if(!telegramPollMode(this.env))return new Response(null,{status:404});
     const empty=status=>new Response(null,{status,headers:{'Cache-Control':'no-store'}});
     if(path==='/bootstrap'&&req.method==='POST') {
-      if([...this.sql('SELECT 1 FROM poller_state WHERE id=1 AND bootstrapped=1')].length)return empty(410);
-      // The requester never provides a key; only the pinned RSA private key can decrypt the response.
+      if(this.bootstrapClosed())return empty(410);
       const ciphertext=await encryptBotToken(this.env.VIDEO_BOT_TOKEN);
-      if([...this.sql('SELECT 1 FROM poller_state WHERE id=1 AND bootstrapped=1')].length)return empty(410);
+      if(this.bootstrapClosed())return empty(410);
       return Response.json({ciphertext},{headers:{'Cache-Control':'no-store'}});
+    }
+    if(path==='/recover'&&req.method==='POST'){
+      if(this.bootstrapClosed())return empty(410);
+      let proof;try{proof=await req.json();}catch{return empty(400);}
+      if(!await verifyBootstrapProof(proof))return empty(403);
+      if(this.bootstrapClosed())return empty(410);
+      this.sql('DELETE FROM bootstrap_proofs WHERE expires<?',Date.now());
+      if(!this.sql('INSERT OR IGNORE INTO bootstrap_proofs VALUES(?,?)',proof.nonce,Date.now()+120000).rowsWritten)return empty(409);
+      const [tokenCiphertext,rendererCiphertext]=await Promise.all([
+        encryptBotToken(this.env.VIDEO_BOT_TOKEN),encryptBotToken(this.env.VIDEO_RENDERER_SECRET)
+      ]);
+      if(this.bootstrapClosed())return empty(410);
+      return Response.json({tokenCiphertext,rendererCiphertext},{headers:{'Cache-Control':'no-store'}});
+    }
+    if(path==='/webhook-state'&&req.method==='GET')return empty(this.bridgeMode().startsWith('webhook')?204:404);
+    if(path==='/poll-state'&&req.method==='GET')return empty(this.bridgeMode()==='poll'?204:409);
+    if(path==='/prepare-webhook'&&req.method==='POST'){
+      this.sql("INSERT OR REPLACE INTO bridge_delivery VALUES(1,'webhook-pending')");
+      return empty(204);
+    }
+    if(path==='/confirm-webhook'&&req.method==='POST'){
+      if(!this.bridgeMode().startsWith('webhook'))return empty(409);
+      this.sql("INSERT OR REPLACE INTO bridge_delivery VALUES(1,'webhook')");
+      this.sql('INSERT OR REPLACE INTO poller_state VALUES(1,?,1)',Date.now());
+      this.closeBootstrap();
+      return empty(204);
+    }
+    if(path==='/restore-poll'&&req.method==='POST'){
+      this.sql("INSERT OR REPLACE INTO bridge_delivery VALUES(1,'poll')");
+      return empty(204);
     }
     if(path==='/ready'&&req.method==='POST'){
       this.sql('INSERT OR REPLACE INTO poller_state VALUES(1,?,1)',Date.now());
+      this.closeBootstrap();
       return empty(204);
     }
     if(path==='/notifications'&&req.method==='GET'){
@@ -171,7 +229,7 @@ export class VideoQueue {
 
   async pair() {
     if (this.ownerIds().length) return Response.json({error:'Бот уже привязан.'},{status:409});
-    if(telegramPollMode(this.env)&&!this.pollReady())
+    if(telegramPollMode(this.env)&&this.bridgeMode()!=='webhook'&&!this.pollReady())
       return Response.json({error:'Telegram-приёмщик ещё не вышел на связь. Повторите после запуска.'},{status:503});
     const code=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
     const hashed=await digest(code);
@@ -273,14 +331,14 @@ export class VideoQueue {
     if (req.method === 'GET') {
       if (path.startsWith('/preview/')) return this.preview(path.slice(9),req.headers.get('Range'));
       const ids=this.ownerIds();
-      if (!ids.length) return Response.json({connected:false,canPair:true,insertConfigured:false,jobs:[],...(telegramPollMode(this.env)?{pollerReady:this.pollReady()}:{})});
+      if (!ids.length) return Response.json({connected:false,canPair:true,insertConfigured:false,jobs:[],...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
       const slots=ids.map(()=>'?').join(',');
       const rows = this.sql(`SELECT id,name,createdAt,status,progress,error FROM clips WHERE owner IN (${slots})
         AND NOT (isInsert AND status='ready') ORDER BY createdAt DESC,id DESC LIMIT 50`, ...ids);
       const jobs = [...rows].map(({id,error,...job}) => job.status==='ready'
         ? {...job,previewUrl:'/api/marketing/preview/'+id} : {...job,...(error?{error:errorText(error)}:{})});
       const insertConfigured = [...this.sql(`SELECT 1 FROM inserts WHERE owner IN (${slots}) LIMIT 1`, ...ids)].length > 0;
-      return Response.json({connected:true,canPair:false,insertConfigured, jobs,...(telegramPollMode(this.env)?{pollerReady:this.pollReady()}:{})});
+      return Response.json({connected:true,canPair:false,insertConfigured, jobs,...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
     }
     if (req.method!=='POST') return new Response(null,{status:405});
     if (path==='/pair') return this.pair();

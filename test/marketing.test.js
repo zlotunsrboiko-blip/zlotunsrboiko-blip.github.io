@@ -374,3 +374,47 @@ test('poll bridge bootstrap is pinned encrypted, one-shot, independently authent
   assert.equal(remaining.length,outbox.length-1);
   assert.equal(sent.length,0);
 });
+
+test('new RSA recovery proof enforces possession, expiry, generation closure, and safe hybrid fallback',async t=>{
+  const {pollCredential,webhookCredential}=await import('../src/marketing.js');
+  const {verifyBootstrapProof}=await import('../src/video-queue.js');
+  const keys=await crypto.subtle.generateKey({name:'RSA-PSS',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
+  const pub=Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64');
+  const timestamp=Date.now(),nonce='12345678123456781234567812345678';
+  const message=new TextEncoder().encode('ZlotunVideoStudio/renderer-recovery/v2\n'+timestamp+'\n'+nonce);
+  const proof={timestamp,nonce,signature:Buffer.from(await crypto.subtle.sign({name:'RSA-PSS',saltLength:32},keys.privateKey,message)).toString('base64')};
+  assert.equal(await verifyBootstrapProof(proof,pub,timestamp),true);
+  assert.equal(await verifyBootstrapProof(proof,pub,timestamp+61000),false);
+  assert.equal(await verifyBootstrapProof({...proof,nonce:'abcd'.repeat(8)},pub,timestamp),false);
+  const {env,queue,read}=fixture(t,{VIDEO_OWNER_IDS:'',VIDEO_TELEGRAM_MODE:'poll',VIDEO_RENDERER_MODE:'pull',
+    VIDEO_RENDERER_SECRET:'separate-renderer-key-32-chars-or-more'});
+  queue.telegram=async()=>{throw new Error('Forbidden Worker outbound');};
+  const auth=await pollCredential(env.VIDEO_BOT_TOKEN),wh=await webhookCredential(env.VIDEO_BOT_TOKEN);
+  assert.notEqual(auth,wh);
+  const poll=(path,{secret=auth,method='POST',data}={})=>worker.fetch(new Request(root+'/internal/telegram-poll'+path,{
+    method,headers:{Authorization:'Bearer '+secret,'Content-Type':'application/json'},...(data?{body:JSON.stringify(data)}:{})
+  }),env);
+  const pair=()=>worker.fetch(new Request(root+'/api/marketing/pair',{method:'POST',
+    headers:{'X-App-Request':'digital-goods','X-App-Password':password,'Content-Type':'application/json'},body:'{}'}),env);
+  assert.equal((await poll('/recover',{secret:'',data:proof})).status,403);
+  assert.equal((await poll('/prepare-webhook',{secret:env.VIDEO_RENDERER_SECRET})).status,403);
+  assert.equal((await hook(env,1,{},wh)).status,404);
+  assert.equal((await poll('/prepare-webhook')).status,204);
+  assert.equal((await hook(env,2,{},wh)).status,204);
+  assert.equal((await hook(env,3,{},auth)).status,403);
+  assert.equal((await poll('/confirm-webhook')).status,204);
+  assert.equal((await poll('/recover',{secret:'',data:proof})).status,410);
+  queue.sql('UPDATE poller_state SET lastSeen=0 WHERE id=1');
+  assert.equal((await read()).pollerReady,false);
+  assert.equal((await read()).transport,'webhook');
+  const code=(await (await pair()).json()).code;
+  assert.match(code,/^[a-f0-9]{32}$/);
+  assert.equal((await hook(env,4,{text:'/pair '+code},wh)).status,200);
+  const accepted=await (await hook(env,5,{},wh)).json();
+  assert.match(accepted.text,/видео принято/);
+  assert.equal((await read()).jobs.length,1);
+  assert.equal((await poll('/updates',{data:{}})).status,409);
+  assert.equal((await poll('/restore-poll')).status,204);
+  assert.equal((await hook(env,6,{},wh)).status,404);
+  assert.equal((await read()).transport,'poll');
+});

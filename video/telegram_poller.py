@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import stat
+import secrets
 import subprocess
 import sys
 import time
@@ -18,6 +19,9 @@ import urllib.request
 from pull_renderer import Client, NoRedirect, LIMIT
 
 DOMAIN = b'ZlotunVideoStudio/telegram-poll/v1'
+WEBHOOK_DOMAIN=b'ZlotunVideoStudio/telegram-webhook/v1'
+RECOVERY_DOMAIN='ZlotunVideoStudio/renderer-recovery/v2'
+WEBHOOK_URL='https://digital-goods-service.zlotunsr-boiko.workers.dev/webhooks/marketing/telegram'
 BOT_NAME = 'zlotunvideostudiobot'
 TOKEN_PATTERN = re.compile(r'[1-9]\d{5,16}:[\w-]{25,256}', re.ASCII)
 
@@ -72,11 +76,14 @@ class TelegramAPI:
         if code!=200 or not result.get('ok'):raise ValueError('Telegram operation failed')
         return result['result']
 
-    def verify(self, clear_webhook=False):
+    def verify_identity(self):
         me=self.rpc('getMe')
         if not me.get('is_bot') or str(me.get('username','')).lower()!=BOT_NAME:
             raise ValueError('Token belongs to another bot')
         print('Telegram getMe verified: @ZlotunVideoStudioBot',flush=True)
+
+    def verify(self,clear_webhook=False):
+        self.verify_identity()
         info=self.rpc('getWebhookInfo')
         if info.get('url'):
             if not clear_webhook:raise ValueError('Existing webhook, explicit approval required')
@@ -112,6 +119,36 @@ class PollBridge:
     def ready(self):
         status,_=self.request('/ready')
         if status!=204:raise ValueError('Worker bridge not ready')
+
+    def register_webhook(self):
+        self.telegram.verify_identity()
+        info=self.telegram.rpc('getWebhookInfo')
+        if info.get('url') not in ('',None,WEBHOOK_URL):
+            raise ValueError('Unrelated webhook; stop')
+        status,_=self.request('/prepare-webhook')
+        if status!=204:raise ValueError('Worker pending webhook not confirmed')
+        try:
+            print('Telegram setWebhook: requesting official HTTPS callback',flush=True)
+            secret=hmac.new(self.telegram.token.encode(),WEBHOOK_DOMAIN,hashlib.sha256).hexdigest()
+            self.telegram.rpc('setWebhook',{'url':WEBHOOK_URL,'secret_token':secret,'allowed_updates':['message'],
+                'max_connections':1,'drop_pending_updates':False})
+            info=self.telegram.rpc('getWebhookInfo')
+            if info.get('url')!=WEBHOOK_URL:raise ValueError('Telegram webhook mismatch')
+            status,_=self.request('/confirm-webhook')
+            if status!=204:raise ValueError('Worker webhook confirmation failed')
+            print('Official Telegram webhook registered and verified by getWebhookInfo',flush=True)
+        except (OSError,ValueError,KeyError,urllib.error.URLError):
+            # Restore polling only after Telegram confirms the expected webhook is inactive.
+            try:
+                info=self.telegram.rpc('getWebhookInfo')
+                if info.get('url')==WEBHOOK_URL:
+                    self.telegram.rpc('deleteWebhook',{'drop_pending_updates':False})
+                if not self.telegram.rpc('getWebhookInfo').get('url'):
+                    status,_=self.request('/restore-poll')
+                    if status==204:print('Webhook unavailable; verified fallback restored',flush=True)
+            except (OSError,ValueError,KeyError,urllib.error.URLError):
+                print('Webhook status uncertain; do not start a parallel poller',flush=True)
+            raise
 
     def forward(self,update):
         status,body=self.request('/updates',update)
@@ -180,6 +217,32 @@ def bootstrap(worker,renderer_secret,private_key,output,http=None):
     print('Bot token saved in private file',flush=True)
 
 
+def recover(worker,private_key,bot_output,renderer_output,http=None):
+    if pathlib.Path(bot_output).exists() or pathlib.Path(renderer_output).exists():
+        raise ValueError('Recovery requires fresh private destination files')
+    key_mode=pathlib.Path(private_key).stat().st_mode
+    if key_mode&0o077:raise ValueError('Private key permissions invalid')
+    now=int(time.time()*1000);nonce=secrets.token_hex(16)
+    message=(RECOVERY_DOMAIN+'\n'+str(now)+'\n'+nonce).encode()
+    sig=subprocess.run(['openssl','dgst','-sha256','-sign',private_key,'-sigopt','rsa_padding_mode:pss',
+                        '-sigopt','rsa_pss_saltlen:32'],input=message,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+    status,body=(http or HttpClient()).request(worker.rstrip('/')+'/internal/telegram-poll/recover',
+        payload={'timestamp':now,'nonce':nonce,'signature':base64.b64encode(sig).decode('ascii')})
+    if status!=200:raise ValueError('Recovery unavailable')
+    payload=json.loads(body)
+    def decrypt(name):
+        ciphertext=base64.b64decode(payload[name],validate=True)
+        if len(ciphertext)!=256:raise ValueError('Invalid encrypted recovery')
+        return subprocess.run(['openssl','pkeyutl','-decrypt','-inkey',private_key,'-pkeyopt','rsa_padding_mode:oaep',
+            '-pkeyopt','rsa_oaep_md:sha256','-pkeyopt','rsa_mgf1_md:sha256'],input=ciphertext,
+            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True).stdout
+    token=decrypt('tokenCiphertext');renderer=decrypt('rendererCiphertext')
+    if not TOKEN_PATTERN.fullmatch(token.decode('ascii')) or not re.fullmatch(r'[\w-]{32,256}',renderer.decode('ascii'),flags=re.ASCII):
+        raise ValueError('Recovered private secrets invalid')
+    private_write(bot_output,token);private_write(renderer_output,renderer)
+    print('Bot and renderer secrets recovered in private files (0600)',flush=True)
+
+
 def valid_worker(url):
     p=urllib.parse.urlsplit(url)
     return p.scheme=='https' and p.hostname=='digital-goods-service.zlotunsr-boiko.workers.dev' and not p.username and not p.password and p.path in ('','/') and not p.query and not p.fragment
@@ -187,7 +250,7 @@ def valid_worker(url):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode',choices=['bootstrap','verify','poller','renderer'])
+    parser.add_argument('mode',choices=['bootstrap','recover','verify','register-webhook','poller','notifier','renderer'])
     parser.add_argument('--worker',default='https://digital-goods-service.zlotunsr-boiko.workers.dev')
     parser.add_argument('--renderer-secret-file',required=True)
     parser.add_argument('--bot-token-file',required=True)
@@ -197,16 +260,41 @@ def main():
     args=parser.parse_args()
     if not valid_worker(args.worker):return 2
     try:
+        if args.mode=='recover':
+            if not args.private_key:raise ValueError('Private key required')
+            recover(args.worker,args.private_key,args.bot_token_file,args.renderer_secret_file)
+            return 0
         renderer_secret=read_secret(args.renderer_secret_file)
         if args.mode=='bootstrap':
             if not args.private_key:raise ValueError('Private key required')
             bootstrap(args.worker,renderer_secret,args.private_key,args.bot_token_file)
             return 0
         telegram=TelegramAPI(read_secret(args.bot_token_file))
+        if args.mode=='register-webhook':
+            PollBridge(args.worker,telegram).register_webhook()
+            return 0
+        if args.mode=='notifier':
+            telegram.verify_identity()
+            if telegram.rpc('getWebhookInfo').get('url')!=WEBHOOK_URL:
+                raise ValueError('Verified webhook required')
+            bridge=PollBridge(args.worker,telegram)
+            while True:
+                try:
+                    if time.monotonic()-bridge.last_heartbeat>30:
+                        bridge.ready();bridge.last_heartbeat=time.monotonic()
+                    bridge.notifications()
+                    if args.once:return 0
+                    time.sleep(5)
+                except (OSError,ValueError,KeyError,urllib.error.URLError):
+                    print('Notifier temporarily unavailable; retrying',flush=True)
+                    if args.once:return 1
+                    time.sleep(8)
         if args.mode in ('verify','poller'):
             telegram.verify(clear_webhook=args.clear_webhook)
             if args.mode=='verify':return 0
             bridge=PollBridge(args.worker,telegram)
+            status,_=bridge.request('/restore-poll')
+            if status!=204:raise ValueError('Poll fallback not confirmed')
             while True:
                 try:
                     bridge.iterate()

@@ -3,10 +3,11 @@ export const owners = env => String(env.VIDEO_OWNER_IDS || '').split(',').map(s 
 export const pullMode = env => env.VIDEO_RENDERER_MODE === 'pull';
 export const telegramPollMode = env => env.VIDEO_TELEGRAM_MODE === 'poll';
 const POLL_DOMAIN='ZlotunVideoStudio/telegram-poll/v1';
-export async function pollCredential(token) {
+export async function pollCredential(token,domain=POLL_DOMAIN) {
   const enc=new TextEncoder(),key=await crypto.subtle.importKey('raw',enc.encode(token),{name:'HMAC',hash:'SHA-256'},false,['sign']);
-  return Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,enc.encode(POLL_DOMAIN))),n=>n.toString(16).padStart(2,'0')).join('');
+  return Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,enc.encode(domain))),n=>n.toString(16).padStart(2,'0')).join('');
 }
+export const webhookCredential=token=>pollCredential(token,'ZlotunVideoStudio/telegram-webhook/v1');
 const rendererSecret = env => /^[\w-]{32,256}$/.test(env.VIDEO_RENDERER_SECRET || '') &&
   ![env.APP_PASSWORD, env.VIDEO_WEBHOOK_SECRET, env.VIDEO_BOT_TOKEN].includes(env.VIDEO_RENDERER_SECRET);
 
@@ -40,12 +41,15 @@ export async function marketingPreview(env,id,range) {
 }
 
 export async function videoWebhook(req, env, equalSecret, readJson) {
-  if (telegramPollMode(env)) return new Response(null,{status:404});
   if (req.method !== 'POST') return new Response(null, {status:405});
   const service = queue(env);
   if (!service) return new Response(null, {status:503});
   const secret = req.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
-  if (!await equalSecret(secret, env.VIDEO_WEBHOOK_SECRET)) return new Response(null, {status:403});
+  if(telegramPollMode(env)) {
+    const enabled=await service.fetch('https://video/poll/webhook-state');
+    if(enabled.status!==204)return new Response(null,{status:404});
+    if(!await equalSecret(secret,await webhookCredential(env.VIDEO_BOT_TOKEN)))return new Response(null,{status:403});
+  } else if (!await equalSecret(secret, env.VIDEO_WEBHOOK_SECRET)) return new Response(null, {status:403});
   return forwardUpdate(service,await readJson(req));
 }
 
@@ -60,9 +64,16 @@ export async function videoTelegramPoll(req,env,equalSecret,readJson) {
     if (!rendererSecret(env)||!await equalSecret(auth,'Bearer '+env.VIDEO_RENDERER_SECRET))return denied(403);
     return service.fetch('https://video/poll/bootstrap',{method:'POST'});
   }
+  if(path==='/recover'&&req.method==='POST') {
+    const proof=await readJson(req);
+    return service.fetch('https://video/poll/recover',{method:'POST',body:JSON.stringify(proof)});
+  }
   if (!await equalSecret(auth,'Bearer '+await pollCredential(env.VIDEO_BOT_TOKEN)))return denied(403);
-  if (path==='/updates'&&req.method==='POST') return forwardUpdate(service,await readJson(req));
-  if ((path==='/ready'&&req.method==='POST') || (path==='/notifications'&&req.method==='GET') ||
+  if (path==='/updates'&&req.method==='POST') {
+    if((await service.fetch('https://video/poll/poll-state')).status!==204)return denied(409);
+    return forwardUpdate(service,await readJson(req));
+  }
+  if ((['/ready','/prepare-webhook','/confirm-webhook','/restore-poll'].includes(path)&&req.method==='POST') || (path==='/notifications'&&req.method==='GET') ||
       (/^\/notifications\/\d{1,16}\/ack$/.test(path)&&req.method==='POST'))
     return service.fetch('https://video/poll'+path,{method:req.method});
   return denied(404);
