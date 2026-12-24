@@ -1,3 +1,4 @@
+import {marketingStatus, marketingPreview} from './marketing.js';
 import {Inventory, StoreError} from './inventory.js';
 import {SupplierError,supplierAccount,supplierProducts} from './supplier.js';
 import {roboticAccount,roboticProducts} from './roboticvn.js';
@@ -11,7 +12,7 @@ const enabled=value=>value===true||String(value).toLowerCase()==='true';
 export const securityHeaders = {
   'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
-  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 };
 const json = (data, status = 200) => new Response(JSON.stringify(data), {status, headers: {...securityHeaders, 'Content-Type': 'application/json; charset=utf-8'}});
 export class ApiError extends Error {
@@ -25,7 +26,7 @@ function date(value) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value || '') || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value) throw new ApiError('Укажите существующую дату.');
   return value;
 }
-async function body(req) {
+export async function body(req) {
   if (!req.headers.get('content-type')?.startsWith('application/json')) throw new ApiError('Ожидается JSON.');
   if (Number(req.headers.get('content-length')) > 512000) throw new ApiError('Слишком большой запрос.', 413);
   const reader = req.body?.getReader(), decoder = new TextDecoder();
@@ -48,7 +49,7 @@ function cursor(params, limit) {
   if (page) { if (page.length > 4000) throw new ApiError('Некорректная страница.'); query.set('pageToken', page); }
   return query;
 }
-async function equalSecret(a, b) {
+export async function equalSecret(a, b) {
   const enc = new TextEncoder();
   const [x, y] = await Promise.all([a, b].map(v => crypto.subtle.digest('SHA-256', enc.encode(v))));
   const xx = new Uint8Array(x), yy = new Uint8Array(y); let diff = 0;
@@ -93,6 +94,13 @@ export async function handleApi(req, env, fetcher = fetch) {
     const sessionToken = requestSession(req);
     if (sessionToken) await verifySession(env, sessionToken);
     else if (env.APP_PASSWORD && !await equalSecret(password, env.APP_PASSWORD)) throw new ApiError('Неверный пароль сервиса.', 401);
+    if (route === '/api/marketing/status' && req.method === 'GET') return json(await marketingStatus(env));
+    const preview = /^\/api\/marketing\/preview\/(\d{1,16})$/.exec(route);
+    if (preview && req.method === 'GET') {
+      if (!env.APP_PASSWORD || env.APP_PASSWORD.length < 16) throw new ApiError('Просмотр недоступен.', 503);
+      const response = await marketingPreview(env,preview[1],req.headers.get('Range'));
+      return new Response(response.body,{status:response.status,headers:{...securityHeaders,...Object.fromEntries(response.headers)}});
+    }
     const key = env.YANDEX_API_KEY || req.headers.get('x-market-key');
     if (!key || key.length > 2048) throw new ApiError('Введите API-ключ Маркета.', 401);
     const business = id(settings.businessId || req.headers.get('x-business-id'), 'ID кабинета');

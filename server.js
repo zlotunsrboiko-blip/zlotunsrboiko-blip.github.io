@@ -15,9 +15,9 @@ export function createServer(env, fetcher = fetch) {
         for await (const chunk of req) { size += chunk.length; if (size > 512000) { res.writeHead(413); res.end(); return; } chunks.push(chunk); }
         const request = new Request(url, {method: req.method, headers: req.headers, body: ['GET', 'HEAD'].includes(req.method) ? undefined : Buffer.concat(chunks)});
         const response = await handleApi(request, env, fetcher);
-        res.writeHead(response.status, Object.fromEntries(response.headers)); res.end(await response.text()); return;
+        res.writeHead(response.status, Object.fromEntries(response.headers)); res.end(Buffer.from(await response.arrayBuffer())); return;
       }
-      const files = {'/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/pool.js': ['pool.js', 'text/javascript'], '/connection.js': ['connection.js', 'text/javascript'], '/styles.css': ['styles.css', 'text/css']};
+      const files = {'/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/pool.js': ['pool.js', 'text/javascript'], '/connection.js': ['connection.js', 'text/javascript'], '/styles.css': ['styles.css', 'text/css'], '/marketing.css': ['marketing.css', 'text/css'], '/marketing.js': ['marketing.js', 'text/javascript']};
       const file = files[url.pathname];
       if (!file || !['GET', 'HEAD'].includes(req.method)) { res.writeHead(404); res.end(); return; }
       res.writeHead(200, {...securityHeaders, 'Content-Type': `${file[1]}; charset=utf-8`});

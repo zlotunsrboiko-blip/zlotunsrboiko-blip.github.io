@@ -14,10 +14,12 @@ function money(value) { if(!value || value.value==null)return 'Сумма не �
 function badge(status) { return el('span',`badge ${status==='DELIVERED'?'green':status==='CANCELLED'?'red':status==='FINISHED'?'gray':''}`,labels[status]||status||'Нет статуса'); }
 async function api(path, options={}) {
   const epoch=state.epoch,c=state.credentials||{};
+  const {blob=false,...fetchOptions}=options;
   let response;
-  try { response=await fetch(window.serviceUrl(path),{...options,cache:'no-store',headers:{'Content-Type':'application/json','X-App-Request':'digital-goods',...(c.token?{Authorization:`Bearer ${c.token}`}:{'X-Market-Key':c.key||'','X-App-Password':encodeURIComponent(c.password||'')}),'X-Business-Id':c.business||'','X-Campaign-Id':c.campaign||''}}); }
+  try { response=await fetch(window.serviceUrl(path),{...fetchOptions,cache:'no-store',headers:{'Content-Type':'application/json','X-App-Request':'digital-goods',...(c.token?{Authorization:`Bearer ${c.token}`}:{'X-Market-Key':c.key||'','X-App-Password':encodeURIComponent(c.password||'')}),'X-Business-Id':c.business||'','X-Campaign-Id':c.campaign||''}}); }
   catch { const e=new Error(options.method==='POST'?'Связь прервалась. Проверьте результат в Маркете перед повторной отправкой.':'Сервер недоступен. Проверьте соединение.');e.uncertain=options.method==='POST';throw e; }
   if(epoch!==state.epoch)throw new Error('Вход завершён.');
+  if(blob && response.ok){if(!/^video\/mp4(?:;|$)/i.test(response.headers.get('Content-Type')||''))throw new Error('Сервер не вернул MP4.');const media=await response.blob();if(epoch!==state.epoch)throw new Error('Вход завершён.');return media;}
   let data;
   try { data=await response.json(); } catch { const e=new Error('Не удалось прочитать ответ сервера. При отправке проверьте результат в Маркете перед повтором.');e.uncertain=options.method==='POST';throw e; }
   if(!response.ok||data.error){const error=new Error(data.error||'Не удалось выполнить запрос.');error.status=response.status;error.uncertain=data.uncertain||(options.method==='POST'&&response.status>=500);throw error;}return data;
@@ -98,7 +100,7 @@ function readSavedSession(){
   forgetSavedSession();return null;
 }
 async function showWorkspace(){
-  $('#api-key').value='';$('#app-password').value='';$('#login').hidden=true;$('#workspace').hidden=false;$('#logout').hidden=false;
+  $('#api-key').value='';$('#app-password').value='';$('#login').hidden=true;$('#workspace').hidden=false;$('#logout').hidden=false;if($('#marketing-toggle'))$('#marketing-toggle').hidden=false;
   $('#logout').title=state.credentials?.token?'Выйти и забыть это устройство':'Выйти';
   $('#account-label').textContent=`Магазин ${state.permissions.campaignId}`;await loadOrders();
 }
@@ -124,13 +126,13 @@ $('#logout').addEventListener('click',async()=>{
   $('#logout').disabled=true;
   try{
     if(state.credentials?.token)try{await api('/api/session/logout',{method:'POST',body:'{}'});}catch(error){if(error.status!==401)throw error;}
-    forgetSavedSession();state.epoch++;state.credentials=null;
+    window.marketingWorkspace?.close();forgetSavedSession();state.epoch++;state.credentials=null;
     document.querySelectorAll('#orders textarea,#reply-text').forEach(input=>input.value='');location.reload();
   }catch{notice('Не удалось завершить вход на сервере. Проверьте соединение и нажмите «Выйти» ещё раз.');$('#logout').disabled=false;}
 });
 visibilityToggle($('#api-key'),'Показать API-ключ','Скрыть API-ключ');visibilityToggle($('#app-password'));
 window.addEventListener('beforeunload',e=>{if([...document.querySelectorAll('#orders textarea,#reply-text')].some(x=>x.value)){e.preventDefault();e.returnValue='';}});
-(async()=>{
+const workspaceReady=(async()=>{
   await window.connectionReady;const today=new Date(),start=new Date();start.setDate(start.getDate()-29);$('#history-from').value=day(start);$('#history-to').value=day(today);
   try{
     const response=await fetch(window.serviceUrl('/api/settings'),{cache:'no-store'});if(!response.ok)throw new Error('settings');const settings=await response.json();
@@ -148,3 +150,29 @@ window.addEventListener('beforeunload',e=>{if([...document.querySelectorAll('#or
   }catch{$('#login-error').textContent='Сервер недоступен. Обновите страницу.';}
   finally{$('#login-button').textContent='Открыть заказы';$('#login-button').disabled=false;}
 })();
+
+let marketingOpen=false, marketingPreviousTab='orders', marketingLoad;
+const marketingToggle=document.querySelector('#marketing-toggle');
+if(marketingToggle) marketingToggle.addEventListener('click',async()=>{
+  if(!state.credentials)return;
+  marketingOpen=!marketingOpen;
+  marketingToggle.textContent=marketingOpen?'Продажи':'Реклама';
+  marketingToggle.setAttribute('aria-pressed',String(marketingOpen));
+  if(!marketingOpen){window.marketingWorkspace?.close();document.body.classList.remove('marketing-mode');$('.tabs').hidden=false;switchTab(marketingPreviousTab);return;}
+  marketingPreviousTab=$('[data-tab].active')?.dataset.tab||'orders';
+  $('.tabs').hidden=true;document.body.classList.add('marketing-mode');
+  let panel=$('#marketing-panel');
+  if(!panel){panel=el('section','panel');panel.id='marketing-panel';panel.append(el('p','muted','Открываем рекламный кабинет…'));$('#workspace').append(panel);}
+  switchTab('marketing');
+  if(!marketingLoad)marketingLoad=new Promise((resolve,reject)=>{
+    const base=location.hostname.endsWith('.github.io')?'./public/':'./';
+    const css=document.createElement('link');css.rel='stylesheet';css.href=base+'marketing.css';
+    const js=document.createElement('script');js.src=base+'marketing.js';js.async=true;
+    js.onload=resolve;js.onerror=()=>{js.remove();css.remove();reject(new Error('Не удалось загрузить рекламу.'));};
+    document.head.append(css,js);
+  }).catch(e=>{marketingLoad=null;throw e;});
+  try{await marketingLoad;if(marketingOpen)window.marketingWorkspace.open(panel,api);}
+  catch(e){if(marketingOpen)panel.replaceChildren(el('p','error-text',e.message+' Переключитесь и попробуйте снова.'));}
+});
+
+workspaceReady;
