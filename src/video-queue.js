@@ -1,4 +1,4 @@
-import {owners, pullMode} from './marketing.js';
+import {owners, pullMode, telegramPollMode} from './marketing.js';
 
 const ERROR_TEXT = Object.freeze({
   unknown_size:'Telegram не указал размер файла. Отправьте видео как MP4 или MOV.',
@@ -17,6 +17,16 @@ const ERROR_TEXT = Object.freeze({
 });
 const errorText = code => Object.hasOwn(ERROR_TEXT,code) ? ERROR_TEXT[code] : ERROR_TEXT.render;
 const WEBHOOK_URL='https://digital-goods-service.zlotunsr-boiko.workers.dev/webhooks/marketing/telegram';
+// Public key only, pinned for the explicitly authorized short-lived cloud bootstrap.
+// The corresponding private key is not in this repository or Cloudflare.
+const BOOTSTRAP_SPKI='MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmIcGY8osGpT1t9QK5suwLPJ1cvUby3c+TCvwmpaGJzByNveJWXhIrPibdJH2m5JygoiwJdaH/XivZa2SrWWsetOax6RO+kmqcbOzCGKtmamVhS8UCqaKV1jjYrUCngg8nK7XcnmRCi/F71DS+2CM87M6pHwrYTQG00aNBhmwwoPKQ2aPuW68khnF+Jl2+Ihsy8nQrEJjUn5zcAKSI3PauLJHuwJCIpquNUm3Ye2x34y/+a+NoEdHU76DTVh05nsJ+RCKFyLN6LRO5zcJKfvKEP5KNPb0+jsh3WltPzDLIfDA5PMkbNBnuF8A09kKOAoJhcfrs4+1Xe7GeyNXYD5y2QIDAQAB';
+export async function encryptBotToken(token,spki=BOOTSTRAP_SPKI) {
+  const bytes=Uint8Array.from(atob(spki),n=>n.charCodeAt(0));
+  const key=await crypto.subtle.importKey('spki',bytes,{name:'RSA-OAEP',hash:'SHA-256'},false,['encrypt']);
+  const ciphertext=new Uint8Array(await crypto.subtle.encrypt({name:'RSA-OAEP'},key,new TextEncoder().encode(token)));
+  return btoa(String.fromCharCode(...ciphertext));
+}
+
 const ignored=()=>new Response(null,{status:204});
 const TG_FAILURES=Object.freeze({
   timeout:'Telegram не ответил за отведённое время. Повторите попытку.',
@@ -70,6 +80,8 @@ export class VideoQueue {
     this.sql('CREATE TABLE IF NOT EXISTS paired_owner (id INTEGER PRIMARY KEY, owner TEXT NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS commands (id INTEGER PRIMARY KEY)');
     this.sql('CREATE TABLE IF NOT EXISTS insert_mode (owner TEXT PRIMARY KEY, expires INTEGER NOT NULL)');
+    this.sql('CREATE TABLE IF NOT EXISTS poller_state (id INTEGER PRIMARY KEY, lastSeen INTEGER NOT NULL, bootstrapped INTEGER NOT NULL)');
+    this.sql('CREATE TABLE IF NOT EXISTS notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, text TEXT NOT NULL)');
     this.sql('CREATE INDEX IF NOT EXISTS queue_status ON clips(status,createdAt)');
     this.sql('CREATE TABLE IF NOT EXISTS inserts (owner TEXT PRIMARY KEY, message INTEGER, file TEXT)');
     this.sql('CREATE TABLE IF NOT EXISTS leases (id INTEGER PRIMARY KEY, nonce TEXT, expires INTEGER, attempts INTEGER, previewKey TEXT)');
@@ -116,16 +128,57 @@ export class VideoQueue {
 
   async notify(owner,text) {
     // Successful render is durable before notification. Telegram failures never destroy a result.
+    if (telegramPollMode(this.env)) {
+      this.sql('INSERT INTO notifications(owner,text) VALUES(?,?)',owner,text);
+      return;
+    }
     try { await this.telegram('sendMessage',{chat_id:owner,text}); } catch {}
+  }
+
+  pollReady() {
+    const row=[...this.sql('SELECT lastSeen FROM poller_state WHERE id=1')][0];
+    return !!row&&row.lastSeen>Date.now()-90000;
+  }
+
+  async poll(req,path) {
+    if(!telegramPollMode(this.env))return new Response(null,{status:404});
+    const empty=status=>new Response(null,{status,headers:{'Cache-Control':'no-store'}});
+    if(path==='/bootstrap'&&req.method==='POST') {
+      if([...this.sql('SELECT 1 FROM poller_state WHERE id=1 AND bootstrapped=1')].length)return empty(410);
+      // The requester never provides a key; only the pinned RSA private key can decrypt the response.
+      const ciphertext=await encryptBotToken(this.env.VIDEO_BOT_TOKEN);
+      if([...this.sql('SELECT 1 FROM poller_state WHERE id=1 AND bootstrapped=1')].length)return empty(410);
+      return Response.json({ciphertext},{headers:{'Cache-Control':'no-store'}});
+    }
+    if(path==='/ready'&&req.method==='POST'){
+      this.sql('INSERT OR REPLACE INTO poller_state VALUES(1,?,1)',Date.now());
+      return empty(204);
+    }
+    if(path==='/notifications'&&req.method==='GET'){
+      const owners=this.ownerIds();
+      const slots=owners.map(()=>'?').join(',');
+      return Response.json(owners.length?[...this.sql(`SELECT id,owner,text FROM notifications WHERE owner IN (${slots}) ORDER BY id LIMIT 20`,...owners)]:[],
+        {headers:{'Cache-Control':'no-store'}});
+    }
+    const match=/^\/notifications\/(\d{1,16})\/ack$/.exec(path);
+    if(match&&req.method==='POST'){
+      const [row]=this.sql('SELECT owner FROM notifications WHERE id=?',match[1]);
+      if(row&&this.ownerIds().includes(row.owner))this.sql('DELETE FROM notifications WHERE id=?',match[1]);
+      return empty(204);
+    }
+    return empty(404);
   }
 
   async pair() {
     if (this.ownerIds().length) return Response.json({error:'Бот уже привязан.'},{status:409});
+    if(telegramPollMode(this.env)&&!this.pollReady())
+      return Response.json({error:'Telegram-приёмщик ещё не вышел на связь. Повторите после запуска.'},{status:503});
     const code=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
     const hashed=await digest(code);
     if (this.ownerIds().length) return Response.json({error:'Бот уже привязан.'},{status:409});
     // Store only the hash. A new request invalidates the previous code.
     this.sql('INSERT OR REPLACE INTO pairing VALUES (1,?,?)',hashed,Date.now()+10*60*1000);
+    if(telegramPollMode(this.env)) return Response.json({code,expiresIn:600,botUrl:'https://t.me/ZlotunVideoStudioBot'});
     try {
       const me=await this.telegram('getMe',{});
       if(!me?.is_bot||String(me.username||'').toLowerCase()!=='zlotunvideostudiobot')
@@ -216,17 +269,18 @@ export class VideoQueue {
   async fetch(req) {
     const path = new URL(req.url).pathname;
     if (path.startsWith('/renderer/')) return pullMode(this.env) ? this.renderer(req,path.slice(9)) : new Response(null,{status:404});
+    if (path.startsWith('/poll/')) return this.poll(req,path.slice(5));
     if (req.method === 'GET') {
       if (path.startsWith('/preview/')) return this.preview(path.slice(9),req.headers.get('Range'));
       const ids=this.ownerIds();
-      if (!ids.length) return Response.json({connected:false,canPair:true,insertConfigured:false,jobs:[]});
+      if (!ids.length) return Response.json({connected:false,canPair:true,insertConfigured:false,jobs:[],...(telegramPollMode(this.env)?{pollerReady:this.pollReady()}:{})});
       const slots=ids.map(()=>'?').join(',');
       const rows = this.sql(`SELECT id,name,createdAt,status,progress,error FROM clips WHERE owner IN (${slots})
         AND NOT (isInsert AND status='ready') ORDER BY createdAt DESC,id DESC LIMIT 50`, ...ids);
       const jobs = [...rows].map(({id,error,...job}) => job.status==='ready'
         ? {...job,previewUrl:'/api/marketing/preview/'+id} : {...job,...(error?{error:errorText(error)}:{})});
       const insertConfigured = [...this.sql(`SELECT 1 FROM inserts WHERE owner IN (${slots}) LIMIT 1`, ...ids)].length > 0;
-      return Response.json({connected:true,canPair:false,insertConfigured, jobs});
+      return Response.json({connected:true,canPair:false,insertConfigured, jobs,...(telegramPollMode(this.env)?{pollerReady:this.pollReady()}:{})});
     }
     if (req.method!=='POST') return new Response(null,{status:405});
     if (path==='/pair') return this.pair();
@@ -351,15 +405,18 @@ export class VideoQueue {
   async renderer(req,path) {
     const empty = status => new Response(null,{status});
     if (path==='/claim' && req.method==='POST') return this.claim();
-    const match=/^\/(\d{1,16})\/(source|ad|ready|failed|progress)$/.exec(path);
+    const match=/^\/(\d{1,16})\/(source|ad|source-id|ad-id|ready|failed|progress)$/.exec(path);
     if (!match) return empty(404);
     const [,id,action]=match, nonce=req.headers.get('X-Render-Lease');
     const job=this.leased(id,nonce);
     if (!job) return empty(409);
-    if (action==='source' || action==='ad') {
+    if (['source','ad','source-id','ad-id'].includes(action)) {
       if (req.method!=='GET') return empty(405);
-      const file=action==='source' ? job.file : !job.isInsert && [...this.sql('SELECT file FROM inserts WHERE owner=? AND message<?',job.owner,job.message)][0]?.file;
+      const onlyId=action.endsWith('-id');
+      if(onlyId!==telegramPollMode(this.env))return empty(404);
+      const file=action.startsWith('source') ? job.file : !job.isInsert && [...this.sql('SELECT file FROM inserts WHERE owner=? AND message<?',job.owner,job.message)][0]?.file;
       if (!file) return empty(404);
+      if(onlyId)return Response.json({fileId:file},{headers:{'Cache-Control':'no-store'}});
       let clip;
       try { clip=await this.download(file); }
       catch { return empty(502); }

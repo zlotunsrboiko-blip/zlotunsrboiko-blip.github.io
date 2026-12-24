@@ -1,5 +1,5 @@
 export {VideoQueue} from './video-queue.js';
-import {videoWebhook, videoRenderer} from './marketing.js';
+import {videoWebhook, videoRenderer, videoTelegramPoll} from './marketing.js';
 import {handleApi, securityHeaders, equalSecret, body, ApiError} from './api.js';
 import {runAutomation} from './automation.js';
 import {runStockSync} from './stock-sync.js';
@@ -7,6 +7,10 @@ export default {
   async scheduled(event,env,ctx){ctx.waitUntil((async()=>{await runAutomation({...env,REQUIRE_PASSWORD:'true'});await runStockSync(env);})());},
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
+    if (path.startsWith('/internal/telegram-poll/')) {
+      try { return await videoTelegramPoll(request,env,equalSecret,body); }
+      catch(error){return new Response(null,{status:error instanceof ApiError?error.status:503,headers:{'Cache-Control':'no-store'}});}
+    }
     if (path.startsWith('/internal/video-renderer/')) {
       try { return await videoRenderer(request, env, equalSecret); }
       catch { return new Response(null,{status:503,headers:{'Cache-Control':'no-store'}}); }

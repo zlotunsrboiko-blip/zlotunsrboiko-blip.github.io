@@ -47,8 +47,8 @@ window.marketingWorkspace=(()=>{
     const seq=++generation,btn=panel.querySelector('#mk-refresh');btn.disabled=true;
     try{
       const data=await request('/api/marketing/status');if(seq!==generation||!view())return;
-      panel.querySelector('#mk-connection').textContent=data.connected?'Бот подключён':'Ожидает настройки';
-      panel.querySelector('#mk-bot-state').textContent=data.connected?'Подключён':data.canPair?'Нужна привязка владельца':'Ожидает настройки сервера';
+      panel.querySelector('#mk-connection').textContent=data.pollerReady===false?'Приёмщик не запущен':data.connected?'Бот подключён':'Ожидает настройки';
+      panel.querySelector('#mk-bot-state').textContent=data.pollerReady===false?'Ожидает облачный приёмщик':data.connected?'Подключён':data.canPair?'Нужна привязка владельца':'Ожидает настройки сервера';
       panel.querySelector('#mk-pair').hidden=!data.canPair;
       if(data.connected){pairGeneration++;panel.querySelector('#mk-pair-message').replaceChildren();panel.querySelector('#mk-pair-btn').disabled=false;}
       panel.querySelector('#mk-insert').textContent=data.insertConfigured?'Файл вставки сохранён':'Файл вставки не задан.';

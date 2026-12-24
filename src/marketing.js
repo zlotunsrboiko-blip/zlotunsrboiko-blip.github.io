@@ -1,6 +1,12 @@
 export const owners = env => String(env.VIDEO_OWNER_IDS || '').split(',').map(s => s.trim()).filter(s => /^[1-9]\d{0,15}$/.test(s));
 
 export const pullMode = env => env.VIDEO_RENDERER_MODE === 'pull';
+export const telegramPollMode = env => env.VIDEO_TELEGRAM_MODE === 'poll';
+const POLL_DOMAIN='ZlotunVideoStudio/telegram-poll/v1';
+export async function pollCredential(token) {
+  const enc=new TextEncoder(),key=await crypto.subtle.importKey('raw',enc.encode(token),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  return Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,enc.encode(POLL_DOMAIN))),n=>n.toString(16).padStart(2,'0')).join('');
+}
 const rendererSecret = env => /^[\w-]{32,256}$/.test(env.VIDEO_RENDERER_SECRET || '') &&
   ![env.APP_PASSWORD, env.VIDEO_WEBHOOK_SECRET, env.VIDEO_BOT_TOKEN].includes(env.VIDEO_RENDERER_SECRET);
 
@@ -34,12 +40,35 @@ export async function marketingPreview(env,id,range) {
 }
 
 export async function videoWebhook(req, env, equalSecret, readJson) {
+  if (telegramPollMode(env)) return new Response(null,{status:404});
   if (req.method !== 'POST') return new Response(null, {status:405});
   const service = queue(env);
   if (!service) return new Response(null, {status:503});
   const secret = req.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
   if (!await equalSecret(secret, env.VIDEO_WEBHOOK_SECRET)) return new Response(null, {status:403});
-  const update = await readJson(req);
+  return forwardUpdate(service,await readJson(req));
+}
+
+export async function videoTelegramPoll(req,env,equalSecret,readJson) {
+  const denied=status=>new Response(null,{status,headers:{'Cache-Control':'no-store'}});
+  if (!telegramPollMode(env)) return denied(404);
+  const service=queue(env);
+  if (!service) return denied(503);
+  const path=new URL(req.url).pathname.slice('/internal/telegram-poll'.length);
+  const auth=req.headers.get('Authorization')||'';
+  if(path==='/bootstrap' && req.method==='POST') {
+    if (!rendererSecret(env)||!await equalSecret(auth,'Bearer '+env.VIDEO_RENDERER_SECRET))return denied(403);
+    return service.fetch('https://video/poll/bootstrap',{method:'POST'});
+  }
+  if (!await equalSecret(auth,'Bearer '+await pollCredential(env.VIDEO_BOT_TOKEN)))return denied(403);
+  if (path==='/updates'&&req.method==='POST') return forwardUpdate(service,await readJson(req));
+  if ((path==='/ready'&&req.method==='POST') || (path==='/notifications'&&req.method==='GET') ||
+      (/^\/notifications\/\d{1,16}\/ack$/.test(path)&&req.method==='POST'))
+    return service.fetch('https://video/poll'+path,{method:req.method});
+  return denied(404);
+}
+
+async function forwardUpdate(service,update) {
   const msg = update?.message, owner = msg?.from?.id;
   // Acknowledge ignored updates so Telegram does not keep redelivering them.
   const ignored = new Response(null, {status:204});
@@ -79,7 +108,7 @@ export async function videoRenderer(req, env, equalSecret) {
   if (!service) return denied(503);
   const path = new URL(req.url).pathname.slice('/internal/video-renderer'.length);
   if (!((path === '/claim' && req.method === 'POST') ||
-    (/^\/\d{1,16}\/(source|ad)$/.test(path) && req.method === 'GET') ||
+    (/^\/\d{1,16}\/(source|ad|source-id|ad-id)$/.test(path) && req.method === 'GET') ||
     (/^\/\d{1,16}\/(ready|failed|progress)$/.test(path) && req.method === 'POST'))) return denied(404);
   if (/\/(failed|progress)$/.test(path) && Number(req.headers.get('Content-Length') || 0)>512) return denied(413);
   const headers = new Headers();

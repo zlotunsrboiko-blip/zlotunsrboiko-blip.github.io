@@ -32,6 +32,7 @@ class Client:
         self.base = base.rstrip('/') + '/internal/video-renderer'
         self.secret = secret
         self.opener = urllib.request.build_opener(NoRedirect())
+        self.opener.addheaders = [('User-agent','ZlotunVideoRenderer/1.0')]
 
     def request(self, path, *, lease=None, data=None, method='GET', limit=4096, content_type=None):
         headers = {'Authorization': 'Bearer ' + self.secret}
@@ -45,6 +46,9 @@ class Client:
             if len(value) > limit:
                 raise ValueError('Response too large')
             return response.status, value
+
+    def fetch_input(self,prefix,which,lease):
+        return self.request(prefix+'/'+which,lease=lease,limit=LIMIT)
 
     def step(self):
         status, content = self.request('/claim', data=b'', method='POST')
@@ -62,13 +66,13 @@ class Client:
         try:
             with tempfile.TemporaryDirectory() as work:
                 src, ad, out = (pathlib.Path(work)/x for x in ('source.mov','insert.mov','ready.mp4'))
-                source_status, source = self.request(prefix+'/source', lease=lease, limit=LIMIT)
+                source_status, source = self.fetch_input(prefix,'source',lease)
                 if source_status != 200 or not source:
                     report('failed', {'code':'download'})
                     return True
                 src.write_bytes(source)
                 if not is_insert:
-                    ad_status, ad_data = self.request(prefix+'/ad', lease=lease, limit=LIMIT)
+                    ad_status, ad_data = self.fetch_input(prefix,'ad',lease)
                     if ad_status != 200 or not ad_data:
                         report('failed', {'code':'missing_insert'})
                         return True

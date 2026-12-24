@@ -311,3 +311,66 @@ test('insert menu arms one next file without caption, retries invalid files, rej
   await hook(env,10,{caption:'/insert'});
   assert.equal([...queue.sql('SELECT isInsert FROM clips WHERE id=?',10)][0].isInsert,1);
 });
+
+test('poll bridge bootstrap is pinned encrypted, one-shot, independently authenticated; no Worker outbound Telegram',async t=>{
+  const {pollCredential}=await import('../src/marketing.js');
+  const {encryptBotToken}=await import('../src/video-queue.js');
+  const keys=await crypto.subtle.generateKey({name:'RSA-OAEP',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['encrypt','decrypt']);
+  const pub=Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64');
+  const enc=await encryptBotToken('dummy-secret-never-live',pub);
+  const dec=await crypto.subtle.decrypt({name:'RSA-OAEP'},keys.privateKey,Buffer.from(enc,'base64'));
+  assert.equal(new TextDecoder().decode(dec),'dummy-secret-never-live');
+  const {env,queue,read,sent}=fixture(t,{VIDEO_OWNER_IDS:'',VIDEO_TELEGRAM_MODE:'poll',VIDEO_RENDERER_MODE:'pull',
+    VIDEO_RENDERER_SECRET:'separate-renderer-key-32-chars-or-more'});
+  queue.telegram=async()=>{throw new Error('Worker must never use Telegram API in poll mode');};
+  const auth=await pollCredential(env.VIDEO_BOT_TOKEN);
+  const poll=(path,{secret=auth,method='POST',data}={})=>worker.fetch(new Request(root+'/internal/telegram-poll'+path,{
+    method,headers:{Authorization:'Bearer '+secret,'Content-Type':'application/json'},...(data?{body:JSON.stringify(data)}:{})
+  }),env);
+  const pair=()=>worker.fetch(new Request(root+'/api/marketing/pair',{method:'POST',
+    headers:{'X-App-Request':'digital-goods','X-App-Password':password,'Content-Type':'application/json'},body:'{}'}),env);
+  const forward=(id,changes={})=>poll('/updates',{data:{update_id:id,message:{message_id:id,chat:{type:'private',id:7},from:{id:7},
+    document:{file_id:'file_'+id,file_size:5,file_name:id+'.mov',mime_type:'video/quicktime'},...changes}}});
+  const render=(path,method='POST',lease=null,body=null,type='application/json')=>worker.fetch(new Request(root+'/internal/video-renderer'+path,{
+    method,headers:{Authorization:'Bearer '+env.VIDEO_RENDERER_SECRET,...(lease?{'X-Render-Lease':lease}:{}),
+    ...(body?{'Content-Type':type,'Content-Length':String(body.length)}:{})},...(body?{body}:{})
+  }),env);
+  assert.notEqual(auth,env.VIDEO_RENDERER_SECRET);
+  assert.equal((await poll('/bootstrap')).status,403);
+  const bootstrap=await (await poll('/bootstrap',{secret:env.VIDEO_RENDERER_SECRET,data:{key:pub}})).json();
+  assert.equal(Buffer.from(bootstrap.ciphertext,'base64').length,256);
+  assert.equal(JSON.stringify(bootstrap).includes(env.VIDEO_BOT_TOKEN),false);
+  assert.equal((await poll('/ready',{secret:env.VIDEO_RENDERER_SECRET})).status,403);
+  assert.equal((await pair()).status,503);
+  assert.equal((await poll('/ready')).status,204);
+  assert.equal((await poll('/bootstrap',{secret:env.VIDEO_RENDERER_SECRET})).status,410);
+  assert.equal((await hook(env,1)).status,404);
+  assert.equal((await forward(2)).status,204);
+  assert.equal((await poll('/updates',{secret:env.VIDEO_RENDERER_SECRET,data:{}})).status,403);
+  const code=(await (await pair()).json()).code;
+  assert.equal((await forward(3,{text:'/pair '+code,chat:{id:8,type:'group'},from:{id:8}})).status,204);
+  assert.match((await (await forward(4,{text:'/pair '+code})).json()).text,/Бот подключён/);
+  assert.equal((await read()).connected,true);
+  assert.equal((await forward(5,{caption:'/insert'})).status,200);
+  let claim=await (await render('/claim')).json();
+  assert.equal(claim.insert,true);
+  assert.equal((await render('/5/source','GET',claim.lease)).status,404);
+  assert.equal((await render('/5/source-id','GET','wrong')).status,409);
+  assert.equal((await (await render('/5/source-id','GET',claim.lease)).json()).fileId,'file_5');
+  assert.equal((await render('/5/ready','POST',claim.lease)).status,204);
+  assert.equal((await forward(6)).status,200);
+  claim=await (await render('/claim')).json();
+  assert.equal((await (await render('/6/ad-id','GET',claim.lease)).json()).fileId,'file_5');
+  await render('/6/progress','POST',claim.lease,'{"percent":50}');
+  assert.equal((await render('/6/ready','POST',claim.lease,'preview','video/mp4')).status,204);
+  const outbox=await (await poll('/notifications',{method:'GET'})).json();
+  assert.ok(outbox.length>=4);
+  assert.ok(outbox.some(v=>v.text.includes('50%')));
+  assert.ok(outbox.some(v=>v.text.includes('разделе «Реклама»')));
+  assert.ok(outbox.every(v=>v.owner==='7'));
+  assert.equal((await poll('/notifications',{method:'GET',secret:env.VIDEO_RENDERER_SECRET})).status,403);
+  assert.equal((await poll('/notifications/'+outbox[0].id+'/ack')).status,204);
+  const remaining=await (await poll('/notifications',{method:'GET'})).json();
+  assert.equal(remaining.length,outbox.length-1);
+  assert.equal(sent.length,0);
+});

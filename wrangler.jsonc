@@ -29,7 +29,8 @@
     "AUTO_DELIVERY": "true",
     "ACTIVATION_WINDOW_DAYS": "7",
     "VIDEO_RENDERER_MODE": "pull",
-    "VIDEO_PREVIEW_STORAGE": "sqlite"
+    "VIDEO_PREVIEW_STORAGE": "sqlite",
+    "VIDEO_TELEGRAM_MODE": "poll"
   },
   "observability": {
     "enabled": false
