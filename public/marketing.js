@@ -1,6 +1,6 @@
 'use strict';
 window.marketingWorkspace=(()=>{
-  let panel,request,generation=0,refreshTimer,mediaUrl,previewGeneration=0,pairGeneration=0,uploadController,uploadId;
+  let panel,request,generation=0,refreshTimer,mediaUrl,previewGeneration=0,pairGeneration=0,uploadController,uploadId,selectedJob;const deleting=new Set();
   const h=(tag,cls,txt)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(txt!=null)n.textContent=txt;return n;};
   const statuses={queued:'В очереди',processing:'Рендеринг',ready:'Готово',failed:'Ошибка',cancelled:'Отменено',uncertain:'Проверить отправку'};
   const view=()=>panel&&!panel.hidden&&document.body.classList.contains('marketing-mode');
@@ -10,7 +10,7 @@ window.marketingWorkspace=(()=>{
         <header class="mk-head"><div class="mk-heading"><span class="mk-kicker"><span class="mk-orbit"></span> DIGITAL GOODS / STUDIO</span><h1>Рекламный кабинет</h1><p>Видео, задачи и результаты — в одном пространстве.</p></div><div class="mk-chip"><i></i><span id="mk-connection">Проверяем подключение</span></div></header>
         <div class="mk-grid">
           <section class="mk-card mk-queue"><div class="mk-card-title"><div><h2>Очередь роликов</h2></div><button class="mk-btn" id="mk-refresh" type="button" aria-label="Обновить очередь">↻</button></div><div id="mk-counts" class="mk-counts"><div><b>—</b><span>В очереди</span></div><div><b>—</b><span>В работе</span></div><div><b>—</b><span>Готово</span></div></div><div id="mk-jobs" class="mk-jobs" aria-live="polite"><p class="mk-muted">Загрузка задач…</p></div></section>
-          <section class="mk-card mk-preview"><h2>Рекламная вставка</h2><div class="mk-stage" aria-label="Схема: затемнённый стоп-кадр и вставка в центре"><div class="mk-stage-back"></div><div class="mk-interlude"><span>ВСТАВКА</span><strong>YOUR<br>AD</strong><small>MP4 / MOV</small></div><div class="mk-stage-index">9:16</div></div><div class="mk-timeline" aria-label="Начало, вставка, продолжение"><span></span><i></i><span></span></div><div class="mk-meta"><span>Стоп-кадр · 50%</span><span>Затемнение + blur</span></div><p class="mk-muted" id="mk-insert">Файл вставки пока не подключён.</p></section>
+          <section class="mk-card mk-preview"><details id="mk-insert-details"><summary><span>Рекламная вставка</span><small id="mk-insert">Проверяем…</small></summary><p class="mk-muted">Чтобы заменить вставку, выберите «Рекламная вставка» при загрузке или отправьте /insert боту. Текущая вставка сохранится до успешной замены.</p><div id="mk-insert-jobs" class="mk-jobs"></div></details><p id="mk-quota" class="mk-muted"></p></section>
           <section class="mk-card mk-input"><h2>Telegram</h2><p class="mk-muted">Отправьте боту MP4 или MOV с разрешённым к использованию материалом. Длительность не ограничена заранее; облачный Telegram Bot API скачивает до 20 МБ на файл. Чтобы заменить рекламу, нажмите в боте «Заменить рекламу» или отправьте <code>/insert</code>, затем пришлите один файл. Подпись не нужна, можно поделиться из галереи.</p><div id="mk-bot-state" class="mk-pill">Ожидает подключения</div><div id="mk-pair" hidden><button type="button" class="mk-btn" id="mk-pair-btn">Подключить Telegram</button><p class="mk-muted" id="mk-pair-message"></p></div><p class="mk-muted">Команды: /status, /cancel, /cancel all.</p><div id="mk-upload" hidden><h3>Загрузка с устройства</h3><p class="mk-muted">Для крупных файлов, которые Telegram Bot API не скачивает.</p><select id="mk-upload-kind" aria-label="Тип файла"><option value="source">Обычное видео</option><option value="insert">Рекламная вставка</option></select><input id="mk-upload-file" type="file" accept="video/mp4,video/quicktime,.mp4,.mov" aria-label="Видеофайл"><div class="mk-upload-actions"><button class="mk-btn" id="mk-upload-send" type="button">Загрузить</button><button class="mk-btn" id="mk-upload-cancel" type="button" disabled>Отмена</button></div><p class="mk-muted" id="mk-upload-progress" role="status"></p></div></section>
           <section class="mk-card mk-output"><h2>Готовое видео</h2><p class="mk-muted">Выберите готовый ролик в очереди. Видео загружается только по запросу. Выберите ролик, чтобы создать черновик или запланировать публикацию в Buffer.</p><div id="mk-player" aria-live="polite"></div></section>
         </div><p id="mk-error" class="mk-error" role="status"></p>
@@ -20,9 +20,9 @@ window.marketingWorkspace=(()=>{
     panel.querySelector('#mk-upload-send').addEventListener('click',upload);
     panel.querySelector('#mk-upload-cancel').addEventListener('click',()=>uploadController?.abort());
   }
-  function clearPreview(){previewGeneration++;if(mediaUrl){URL.revokeObjectURL(mediaUrl);mediaUrl=null;}panel?.querySelector('#mk-player')?.replaceChildren();}
+  function clearPreview(){selectedJob=null;previewGeneration++;if(mediaUrl){URL.revokeObjectURL(mediaUrl);mediaUrl=null;}panel?.querySelector('#mk-player')?.replaceChildren();}
   async function showPreview(job){
-    clearPreview();const seq=previewGeneration,player=panel.querySelector('#mk-player');
+    clearPreview();selectedJob=job.id;const seq=previewGeneration,player=panel.querySelector('#mk-player');
     player.replaceChildren(h('p','mk-muted','Загрузка видео…'));
     try{const blob=await request(job.previewUrl,{blob:true});if(seq!==previewGeneration||!view())return;
       mediaUrl=URL.createObjectURL(blob);const video=h('video','mk-video');video.controls=true;video.playsInline=true;video.preload='metadata';video.src=mediaUrl;
@@ -117,6 +117,27 @@ window.marketingWorkspace=(()=>{
       progress.textContent=signal.aborted?'Загрузка отменена; проверьте очередь, если она уже завершилась.':e.message;
     }finally{uploadId=null;uploadController=null;send.disabled=false;cancel.disabled=true;}
   }
+  const mb=n=>(Number(n)/1e6).toLocaleString('ru-RU',{maximumFractionDigits:1})+' МБ';
+  async function deleteJob(job,button){
+    if(deleting.has(job.id)||!confirm('Удалить «'+job.name+'» из кабинета и освободить его место? Уже переданные в Buffer публикации не изменятся.'))return;
+    deleting.add(job.id);button.disabled=true;button.textContent='Удаляем…';
+    try{
+      await request('/api/marketing/jobs/'+job.id+'/delete',{method:'POST',body:'{}'});
+      if(selectedJob===job.id)clearPreview();
+      await refresh();
+    }catch(e){if(view())panel.querySelector('#mk-error').textContent=e.message;}
+    finally{deleting.delete(job.id);button.disabled=false;button.textContent='Удалить';}
+  }
+  function jobRow(j){
+    const row=h('div','mk-row'),col=h('div',''),name=h('strong','',j.name||'Видео');name.title=j.name||'Видео';
+    col.append(name,h('small','',new Date(j.createdAt).toLocaleString('ru-RU')));if(j.error)col.append(h('small','',j.error));
+    const actions=h('div','mk-row-actions');row.append(col,actions);
+    if(j.status==='ready'&&/^\/api\/marketing\/preview\/\d{1,16}$/.test(j.previewUrl||'')){
+      const play=h('button','mk-play','Смотреть');play.type='button';play.addEventListener('click',()=>showPreview(j));actions.append(play);
+    }else actions.append(h('span','mk-pill',(statuses[j.status]||'Неизвестно')+(j.status==='processing'?' · '+Number(j.progress||0)+'%':'')));
+    if(/^\d{1,16}$/.test(j.id||'')){const del=h('button','mk-delete','Удалить');del.type='button';del.disabled=deleting.has(j.id);del.addEventListener('click',()=>deleteJob(j,del));actions.append(del);}
+    return row;
+  }
   async function refresh(){
     if(!view())return;
     const seq=++generation,btn=panel.querySelector('#mk-refresh');btn.disabled=true;
@@ -127,10 +148,12 @@ window.marketingWorkspace=(()=>{
       panel.querySelector('#mk-pair').hidden=!data.canPair;
       panel.querySelector('#mk-upload').hidden=!(data.connected&&data.directUpload);
       if(data.connected){pairGeneration++;panel.querySelector('#mk-pair-message').replaceChildren();panel.querySelector('#mk-pair-btn').disabled=false;}
-      panel.querySelector('#mk-insert').textContent=data.insertConfigured?'Файл вставки сохранён':'Файл вставки не задан.';
-      const jobs=Array.isArray(data.jobs)?data.jobs:[];
+      panel.querySelector('#mk-insert').textContent=data.insertConfigured?(data.insert?.name||'Вставка сохранена')+(data.insert?.size?' · '+mb(data.insert.size):''):'Не задана';
+      panel.querySelector('#mk-quota').textContent=data.quota?'Свободно '+mb(data.quota.available)+' из '+mb(data.quota.capacity):'';
+      const all=Array.isArray(data.jobs)?data.jobs:[],jobs=all.filter(j=>!j.isInsert),insertJobs=all.filter(j=>j.isInsert);
+      panel.querySelector('#mk-insert-jobs').replaceChildren(...insertJobs.map(jobRow));
       panel.querySelectorAll('#mk-counts b').forEach((n,i)=>n.textContent=jobs.filter(j=>j.status===['queued','processing','ready'][i]).length);
-      const rows=jobs.map(j=>{const row=h('div','mk-row');const col=h('div','');const name=h('strong','',j.name||'Видео');name.title=j.name||'Видео';col.append(name,h('small','',new Date(j.createdAt).toLocaleString('ru-RU')));if(j.error)col.append(h('small','',j.error));row.append(col);if(j.status==='ready'&&/^\/api\/marketing\/preview\/\d{1,16}$/.test(j.previewUrl||'')){const play=h('button','mk-play','Смотреть');play.type='button';play.addEventListener('click',()=>showPreview(j));row.append(play);}else row.append(h('span','mk-pill',(statuses[j.status]||'Неизвестно')+(j.status==='processing'?' · '+Number(j.progress||0)+'%':'')));return row;});
+      const rows=jobs.map(jobRow);
       panel.querySelector('#mk-jobs').replaceChildren(...(rows.length?rows:[h('div','mk-empty','Здесь появятся видео из Telegram.')]));
       panel.querySelector('#mk-error').textContent='';
     }catch(e){if(seq===generation&&view()){panel.querySelector('#mk-connection').textContent='Нет связи с модулем';panel.querySelector('#mk-jobs').replaceChildren(h('div','mk-empty','Сервер видеозадач ещё не подключён.'));panel.querySelector('#mk-error').textContent=e.message;}}

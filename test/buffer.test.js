@@ -7,7 +7,7 @@ const calls=[];
 function mock(url,options){
   calls.push({url,options});
   assert.equal(options.headers.Authorization,'Bearer fake-key');
-  assert.equal(options.redirect,'error');
+  assert.equal(options.redirect,'manual');
   if(url.endsWith('/uploads'))return Promise.resolve(Response.json({id:'asset1',status:'ready'}));
   const {query,variables}=JSON.parse(options.body);
   if(query.includes('account'))return Promise.resolve(Response.json({data:{account:{organizations:[{id:'org1'}]}}}));

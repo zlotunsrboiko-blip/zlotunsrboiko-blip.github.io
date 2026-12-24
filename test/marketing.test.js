@@ -32,6 +32,7 @@ function fixture(t,extra={}) {
   const files = new Map();
   env.VIDEO_PREVIEWS = {
     async put(key,body){ files.set(key,await new Response(body).bytes()); },
+    async delete(key){files.delete(key);},
     async head(key){ return files.has(key) ? {size:files.get(key).length} : null; },
     async get(key,{range}={}) {
       const file = files.get(key);
@@ -94,7 +95,7 @@ test('private preview, per-owner validated insert, replay protection and authent
   assert.equal(files.size,1);
   const {jobs}=await read();
   assert.deepEqual(jobs.map(j=>j.status),['ready','failed','failed']);
-  assert.deepEqual(Object.keys(jobs[0]).sort(),['createdAt','name','previewUrl','progress','status']);
+  assert.deepEqual(Object.keys(jobs[0]).sort(),['createdAt','id','name','previewUrl','progress','status']);
   const url = root + jobs[0].previewUrl;
   const get = (range,pass=password) => worker.fetch(new Request(url,{headers:{
     'X-App-Request':'digital-goods','X-App-Password':pass,...(range ? {Range:range} : {})
@@ -512,4 +513,18 @@ test('direct upload is owner-only, reserves >20MiB, verifies chunks, and streams
   assert.deepEqual(new Uint8Array(await(await render('/'+second.id+'/ad-data','GET',second.lease)).arrayBuffer()),data);
   assert.equal((await render('/'+second.id+'/failed','POST',second.lease,JSON.stringify({code:'download'}))).status,204);
   assert.equal((await(await upload('/quota')).json()).available,total-5);
+});
+
+test('cabinet deletion releases exact direct source, keeps active advert and rejects unauthorized requests',async t=>{
+  const {env,queue,read}=fixture(t,{VIDEO_OWNER_IDS:'7',VIDEO_TELEGRAM_MODE:'poll',VIDEO_RENDERER_MODE:'pull',VIDEO_PREVIEW_STORAGE:'sqlite',VIDEO_RENDERER_SECRET:'separate-renderer-key-32-chars-or-more'});
+  const call=(path,body={},pass=password)=>worker.fetch(new Request(root+'/api/marketing/'+path,{method:'POST',headers:{'X-App-Request':'digital-goods','X-App-Password':pass,'Content-Type':'application/json'},body:JSON.stringify(body)}),env);
+  const make=async(name,kind)=>{const a=await(await call('upload/start',{size:5,name,kind})).json();await queue.fetch(new Request('https://video/upload/'+a.uploadId+'/chunk/0',{method:'POST',body:new Uint8Array(5)}));return (await(await call('upload/'+a.uploadId+'/finish')).json()).jobId;};
+  const insert=await make('ad.mov','insert'); const claim=await(await queue.claim()).json();await queue.renderer(new Request('https://video/ready',{method:'POST',headers:{'X-Render-Lease':claim.lease}}),'/'+insert+'/ready');
+  const job=await make('wrong.mov','source'),other=await make('keep.mov','source'); const url='jobs/'+job+'/delete';
+  assert.equal((await read()).quota.available,700000000-15);assert.equal((await call(url,{},'incorrect')).status,401);
+  assert.equal((await call('jobs/'+insert+'/delete')).status,404);assert.equal((await call(url)).status,200);assert.equal((await call(url)).status,200);
+  const state=await read();assert.equal(state.quota.available,700000000-10);assert.equal(state.insert.name,'ad.mov');assert.ok(state.jobs.some(j=>j.id===String(other)));assert.ok(!state.jobs.some(j=>j.id===String(job)));
+  const leased=await(await queue.claim()).json();assert.equal(leased.id,other);assert.equal((await call('jobs/'+other+'/delete')).status,200);assert.equal(queue.leased(other,leased.lease),null);assert.equal((await read()).quota.available,700000000-5);
+  const ready=await make('ready.mov','source');const r=await(await queue.claim()).json();await queue.renderer(new Request('https://video/ready',{method:'POST',headers:{'X-Render-Lease':r.lease,'Content-Type':'video/mp4','Content-Length':'5'},body:new Uint8Array(5)}),'/'+ready+'/ready');
+  assert.equal((await queue.preview(String(ready))).status,200);assert.equal((await call('jobs/'+ready+'/delete')).status,200);assert.equal((await queue.preview(String(ready))).status,404);assert.equal((await read()).quota.available,700000000-5);
 });

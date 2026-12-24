@@ -34,6 +34,12 @@ export async function marketingPair(env) {
   return service.fetch('https://video/pair', {method:'POST'});
 }
 
+export async function marketingDelete(env,id) {
+  const service=queue(env);
+  if(!service)return Response.json({error:'Видеокабинет недоступен.'},{status:503});
+  return service.fetch('https://video/jobs/'+id+'/delete',{method:'POST'});
+}
+
 export async function marketingPreview(env,id,range) {
   const service = queue(env);
   if (!service) return new Response(null,{status:404});

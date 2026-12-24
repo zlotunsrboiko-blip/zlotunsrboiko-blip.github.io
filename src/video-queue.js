@@ -327,8 +327,8 @@ export class VideoQueue {
     const counts=[...this.sql(`SELECT COUNT(*) AS n,
       SUM(CASE WHEN status='ready' THEN 1 ELSE 0 END) AS ready,
       SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
-      SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) AS cancelled,
-      SUM(CASE WHEN status IN ('ready','failed','cancelled') THEN 100 ELSE progress END) AS progress
+      SUM(CASE WHEN status IN ('cancelled','deleted') THEN 1 ELSE 0 END) AS cancelled,
+      SUM(CASE WHEN status IN ('ready','failed','cancelled','deleted') THEN 100 ELSE progress END) AS progress
       FROM clips WHERE owner=? AND groupKey=?`,j.owner,j.groupKey)][0];
     return '\nПачка (получено '+counts.n+'): '+Math.floor(counts.progress/counts.n)+'% обработано · готово '+counts.ready+' · ошибок '+counts.failed+' · отменено '+counts.cancelled+'.';
   }
@@ -357,7 +357,7 @@ export class VideoQueue {
     const expired=[...this.sql("SELECT uploadId FROM direct_uploads WHERE state='open' AND touchedAt<?",now-UPLOAD_TTL)];
     for(const row of expired)this.releaseDirect(row.uploadId);
     const terminal=[...this.sql(`SELECT u.uploadId FROM direct_uploads u JOIN clips c ON c.id=u.jobId
-      WHERE u.state='queued' AND c.status IN ('ready','failed','cancelled')
+      WHERE u.state='queued' AND c.status IN ('ready','failed','cancelled','deleted')
       AND NOT EXISTS(SELECT 1 FROM inserts i WHERE i.file='upload:'||u.uploadId)`)];
     for(const row of terminal)this.releaseDirect(row.uploadId);
     this.sql("DELETE FROM direct_uploads WHERE state='released' AND touchedAt<?",now-UPLOAD_TTL);
@@ -397,7 +397,7 @@ export class VideoQueue {
     if(!upload)return failure(404,'Загрузка не найдена.');
     if(action==='abort'){
       if(upload.state==='open'){this.releaseDirect(uploadId);return Response.json({aborted:true});}
-      return failure(409,'Файл уже передан в очередь. Отмените задачу через Telegram.');
+      return failure(409,'Файл уже передан в очередь. Удалите ролик в кабинете.');
     }
     if(action==='finish'){
       if(upload.state!=='open'){
@@ -452,8 +452,28 @@ export class VideoQueue {
     return new Response(body,{headers:{'Content-Type':'application/octet-stream','Content-Length':String(meta.size),'Cache-Control':'no-store'}});
   }
 
+  async deleteJob(id) {
+    const fail=(status,error)=>Response.json({error},{status});
+    const job=[...this.sql('SELECT * FROM clips WHERE id=?',id)][0];
+    if(!job||!this.ownerIds().includes(job.owner)||(job.isInsert&&job.status==='ready'))return fail(404,'Ролик не найден.');
+    if(job.status==='deleted')return Response.json({deleted:true});
+    if(job.status==='processing'&&!pullMode(this.env))return fail(409,'Дождитесь завершения обработки.');
+    if(job.status==='ready'){
+      const key=[...this.sql('SELECT previewKey FROM leases WHERE id=?',id)][0]?.previewKey||this.key(id);
+      await this.previewBucket.delete(key);
+    }
+    // Keep a tombstone: a repeated Telegram update must not recreate a removed job.
+    this.sql("UPDATE clips SET status='deleted',file=NULL WHERE id=? AND owner=?",id,job.owner);
+    this.sql('DELETE FROM leases WHERE id=?',id);
+    this.sql('DELETE FROM render_stages WHERE id=?',id);
+    this.cleanupDirect();
+    return Response.json({deleted:true,...(this.directAvailable()?{quota:this.directQuota()}:{})});
+  }
+
   async fetch(req) {
     const path = new URL(req.url).pathname;
+    const remove=/^\/jobs\/(\d{1,16})\/delete$/.exec(path);
+    if(remove)return req.method==='POST'?this.deleteJob(remove[1]):new Response(null,{status:405});
     if(path.startsWith('/upload/'))return this.directUpload(req,path.slice(7));
     if (path.startsWith('/renderer/')) return pullMode(this.env) ? this.renderer(req,path.slice(9)) : new Response(null,{status:404});
     if (path.startsWith('/poll/')) return this.poll(req,path.slice(5));
@@ -462,12 +482,14 @@ export class VideoQueue {
       const ids=this.ownerIds();
       if (!ids.length) return Response.json({connected:false,canPair:true,insertConfigured:false,jobs:[],...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
       const slots=ids.map(()=>'?').join(',');
-      const rows = this.sql(`SELECT id,name,createdAt,status,progress,error FROM clips WHERE owner IN (${slots})
-        AND NOT (isInsert AND status='ready') ORDER BY createdAt DESC,id DESC LIMIT 50`, ...ids);
-      const jobs = [...rows].map(({id,error,...job}) => job.status==='ready'
-        ? {...job,previewUrl:'/api/marketing/preview/'+id} : {...job,...(error?{error:errorText(error)}:{})});
-      const insertConfigured = [...this.sql(`SELECT 1 FROM inserts WHERE owner IN (${slots}) LIMIT 1`, ...ids)].length > 0;
-      return Response.json({connected:true,canPair:false,insertConfigured, jobs,directUpload:this.directAvailable(),...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
+      const rows = this.sql(`SELECT id,name,createdAt,status,progress,error,isInsert FROM clips WHERE owner IN (${slots})
+        AND status!='deleted' AND NOT (isInsert AND status='ready') ORDER BY createdAt DESC,id DESC LIMIT 50`, ...ids);
+      const jobs = [...rows].map(({id,error,isInsert,...job}) => job.status==='ready'
+        ? {...job,id:String(id),previewUrl:'/api/marketing/preview/'+id} : {...job,id:String(id),...(isInsert?{isInsert:true}:{}),...(error?{error:errorText(error)}:{})});
+      const insert=[...this.sql(`SELECT COALESCE(u.name,c.name,'Рекламная вставка') AS name,u.size AS size FROM inserts i LEFT JOIN direct_uploads u ON i.file='upload:'||u.uploadId AND u.owner=i.owner LEFT JOIN clips c ON c.owner=i.owner AND c.message=i.message AND c.isInsert=1 WHERE i.owner IN (${slots}) LIMIT 1`,...ids)][0];
+      const insertConfigured=!!insert;
+      const directUpload=this.directAvailable();if(directUpload)this.cleanupDirect();
+      return Response.json({connected:true,canPair:false,insertConfigured,insert:insert||null,jobs,directUpload,...(directUpload?{quota:this.directQuota()}:{}),...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
     }
     if (req.method!=='POST') return new Response(null,{status:405});
     if (path==='/pair') return this.pair();
