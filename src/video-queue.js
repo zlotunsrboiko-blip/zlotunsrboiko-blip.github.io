@@ -1,5 +1,28 @@
 import {owners, pullMode} from './marketing.js';
 
+const ERROR_TEXT = Object.freeze({
+  unknown_size:'Telegram не указал размер файла. Отправьте видео как MP4 или MOV.',
+  source_size:'Файл больше 20 МБ. Сожмите его и отправьте повторно.',
+  format:'Формат не поддерживается. Нужен MP4 или MOV.',
+  invalid_file:'Telegram передал некорректный файл. Пришлите его повторно.',
+  missing_insert:'Нет проверенной рекламной вставки. Отправьте MP4/MOV с подписью /insert.',
+  invalid_source:'Видео повреждено, слишком длинное или неподдерживаемое (1–180 с, до 4096×2160 пикселей).',
+  invalid_insert:'Вставка повреждена или не соответствует ограничениям (0,5–10 с, до 4096×2160 пикселей).',
+  output_size:'Результат не помещается в лимит 30 МБ. Сожмите исходник или уменьшите разрешение.',
+  render:'Ошибка кодирования видео. Попробуйте перекодировать исходник в MP4 H.264.',
+  download:'Не удалось скачать видео из Telegram. Пришлите файл повторно.',
+  storage:'Хранилище результатов заполнено (до 100 МБ в тестовом режиме).',
+  retries:'Рендерер недоступен или связь прерывалась после трёх попыток. Попробуйте позже.',
+  owner:'Доступ владельца изменился.',
+});
+const errorText = code => Object.hasOwn(ERROR_TEXT,code) ? ERROR_TEXT[code] : ERROR_TEXT.render;
+const WEBHOOK_URL='https://digital-goods-service.zlotunsr-boiko.workers.dev/webhooks/marketing/telegram';
+const ignored=()=>new Response(null,{status:204});
+async function digest(value) {
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value))),
+    n=>n.toString(16).padStart(2,'0')).join('');
+}
+
 // One SQLite-backed Durable Object per bot. No sales bindings or shared cron.
 export class VideoQueue {
   constructor(ctx, env) {
@@ -9,10 +32,111 @@ export class VideoQueue {
     this.sql(`CREATE TABLE IF NOT EXISTS clips (
       id INTEGER PRIMARY KEY, owner TEXT, message INTEGER, name TEXT, createdAt TEXT,
       file TEXT, isInsert INTEGER, status TEXT, UNIQUE(owner,message))`);
+    const columns=[...this.sql('PRAGMA table_info(clips)')].map(c=>c.name);
+    for (const [name,definition] of [['groupKey','TEXT'],['progress','INTEGER NOT NULL DEFAULT 0'],['error','TEXT']])
+      if (!columns.includes(name)) this.sql('ALTER TABLE clips ADD COLUMN '+name+' '+definition);
+    this.sql('CREATE TABLE IF NOT EXISTS pairing (id INTEGER PRIMARY KEY, digest TEXT NOT NULL, expires INTEGER NOT NULL)');
+    this.sql('CREATE TABLE IF NOT EXISTS paired_owner (id INTEGER PRIMARY KEY, owner TEXT NOT NULL)');
+    this.sql('CREATE TABLE IF NOT EXISTS commands (id INTEGER PRIMARY KEY)');
     this.sql('CREATE INDEX IF NOT EXISTS queue_status ON clips(status,createdAt)');
     this.sql('CREATE TABLE IF NOT EXISTS inserts (owner TEXT PRIMARY KEY, message INTEGER, file TEXT)');
     this.sql('CREATE TABLE IF NOT EXISTS leases (id INTEGER PRIMARY KEY, nonce TEXT, expires INTEGER, attempts INTEGER, previewKey TEXT)');
     if (pullMode(env) && env.VIDEO_PREVIEW_STORAGE === 'sqlite') this.sqlitePreviews=new SQLitePreviewBucket(this.sql);
+  }
+
+  ownerIds() {
+    const configured=owners(this.env);
+    return configured.length ? configured : [...this.sql('SELECT owner FROM paired_owner WHERE id=1')].map(row=>row.owner);
+  }
+
+  async telegram(method, payload) {
+    const response=await fetch('https://api.telegram.org/bot'+this.env.VIDEO_BOT_TOKEN+'/'+method,{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),
+      redirect:'error',signal:AbortSignal.timeout(10000)
+    });
+    const data=await response.json();
+    if (!response.ok || !data.ok) throw new Error('Telegram request unavailable');
+    return data.result;
+  }
+
+  reply(owner,text) { return Response.json({method:'sendMessage',chat_id:owner,text}); }
+
+  async notify(owner,text) {
+    // Successful render is durable before notification. Telegram failures never destroy a result.
+    try { await this.telegram('sendMessage',{chat_id:owner,text}); } catch {}
+  }
+
+  async pair() {
+    if (this.ownerIds().length) return Response.json({error:'Бот уже привязан.'},{status:409});
+    const code=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
+    const hashed=await digest(code);
+    if (this.ownerIds().length) return Response.json({error:'Бот уже привязан.'},{status:409});
+    // Store only the hash. A new request invalidates the previous code.
+    this.sql('INSERT OR REPLACE INTO pairing VALUES (1,?,?)',hashed,Date.now()+10*60*1000);
+    try {
+      await this.telegram('setWebhook',{url:WEBHOOK_URL,secret_token:this.env.VIDEO_WEBHOOK_SECRET,
+        allowed_updates:['message'],max_connections:1,drop_pending_updates:false});
+    } catch { return Response.json({error:'Telegram не подтвердил вебхук. Попробуйте ещё раз.'},{status:502}); }
+    return Response.json({code,expiresIn:600,botUrl:'https://t.me/ZlotunVideoStudioBot'});
+  }
+
+  async command({owner,command,id}) {
+    const pairing=/^\/pair ([a-f0-9]{32})$/.exec(command);
+    if (pairing && !this.ownerIds().length) {
+      const hashed=await digest(pairing[1]);
+      const row=[...this.sql('SELECT digest,expires FROM pairing WHERE id=1')][0];
+      // Recheck synchronously after hashing so concurrent requests cannot claim ownership.
+      if (this.ownerIds().length || !row || row.expires<Date.now() || row.digest!==hashed) return ignored();
+      this.sql('INSERT INTO paired_owner VALUES(1,?)',owner);
+      this.sql('DELETE FROM pairing WHERE id=1');
+      return this.reply(owner,'Бот подключён! Пришлите вставку с подписью /insert (0,5–10 c), затем одно видео или альбом. Вебхук не публикует ролики вне закрытого раздела «Реклама».');
+    }
+    if (!this.ownerIds().includes(owner)) return ignored();
+    if (!this.sql('INSERT OR IGNORE INTO commands VALUES(?)',id).rowsWritten) return ignored();
+    if (command==='/start' || command==='/help' || pairing)
+      return this.reply(owner,'Пришлите MP4/MOV до 20 МБ или альбом. /insert в подписи — рекламная вставка, /status — прогресс, /cancel — отмена последней пачки, /cancel all — отмена всех незавершённых, /cancel <ID> — конкретный ролик.');
+    if (command==='/status') {
+      const rows=[...this.sql('SELECT * FROM clips WHERE owner=? ORDER BY createdAt DESC,id DESC LIMIT 10',owner)];
+      if (!rows.length) return this.reply(owner,'Очередь пуста.');
+      return this.reply(owner,'Последние видео (ID):\n'+rows.map(j=>'#'+j.id+' '+j.name+': '+this.label(j)+(j.error?' — '+errorText(j.error):'')).join('\n'));
+    }
+    const cancel=/^\/cancel(?: (all|\d{1,16}))?$/.exec(command);
+    if (!cancel) return this.reply(owner,'Неизвестная команда. Введите /help.');
+    let affected;
+    if (cancel[1]==='all') affected=this.sql("UPDATE clips SET status='cancelled',file=NULL WHERE owner=? AND status IN ('queued','processing')",owner);
+    else if (cancel[1]) affected=this.sql("UPDATE clips SET status='cancelled',file=NULL WHERE owner=? AND id=? AND status IN ('queued','processing')",owner,cancel[1]);
+    else {
+      const last=[...this.sql("SELECT id,groupKey FROM clips WHERE owner=? AND status IN ('queued','processing') ORDER BY createdAt DESC,id DESC LIMIT 1",owner)][0];
+      affected=last ? last.groupKey
+        ? this.sql("UPDATE clips SET status='cancelled',file=NULL WHERE owner=? AND groupKey=? AND status IN ('queued','processing')",owner,last.groupKey)
+        : this.sql("UPDATE clips SET status='cancelled',file=NULL WHERE owner=? AND id=? AND status IN ('queued','processing')",owner,last.id) : {rowsWritten:0};
+    }
+    return this.reply(owner,affected.rowsWritten?'Отменено: '+affected.rowsWritten+'. Уже готовые ролики остались в «Рекламе».':'Нет незавершённых роликов для отмены.');
+  }
+
+  label(j) {
+    return ({queued:'в очереди',processing:'в работе · '+j.progress+'%',ready:'готово · 100%',failed:'ошибка',cancelled:'отменено'})[j.status]||j.status;
+  }
+
+  summary(j) {
+    if (!j.groupKey || !j.groupKey.startsWith('g:')) return '';
+    const counts=[...this.sql(`SELECT COUNT(*) AS n,
+      SUM(CASE WHEN status='ready' THEN 1 ELSE 0 END) AS ready,
+      SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
+      SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) AS cancelled,
+      SUM(CASE WHEN status IN ('ready','failed','cancelled') THEN 100 ELSE progress END) AS progress
+      FROM clips WHERE owner=? AND groupKey=?`,j.owner,j.groupKey)][0];
+    return '\nПачка (получено '+counts.n+'): '+Math.floor(counts.progress/counts.n)+'% обработано · готово '+counts.ready+' · ошибок '+counts.failed+' · отменено '+counts.cancelled+'.';
+  }
+
+  async updateJob(j,status,code=null) {
+    const progress=status==='ready'?100:j.progress||0;
+    const result=this.sql("UPDATE clips SET status=?,progress=?,error=?,file=NULL WHERE id=? AND status IN ('queued','processing')",status,progress,code,j.id);
+    if (!result.rowsWritten) return;
+    let message='#'+j.id+' '+j.name+': '+this.label({...j,status,progress});
+    if (code) message+=' — '+errorText(code);
+    if (status==='ready') message+=j.isInsert?' — вставка установлена.':' — в разделе «Реклама».';
+    await this.notify(j.owner,message+this.summary(j));
   }
 
   async fetch(req) {
@@ -20,22 +144,32 @@ export class VideoQueue {
     if (path.startsWith('/renderer/')) return pullMode(this.env) ? this.renderer(req,path.slice(9)) : new Response(null,{status:404});
     if (req.method === 'GET') {
       if (path.startsWith('/preview/')) return this.preview(path.slice(9),req.headers.get('Range'));
-      const ids = owners(this.env), slots = ids.map(() => '?').join(',');
-      const rows = this.sql(`SELECT id,name,createdAt,status FROM clips WHERE owner IN (${slots})
+      const ids=this.ownerIds();
+      if (!ids.length) return Response.json({connected:false,canPair:true,insertConfigured:false,jobs:[]});
+      const slots=ids.map(()=>'?').join(',');
+      const rows = this.sql(`SELECT id,name,createdAt,status,progress,error FROM clips WHERE owner IN (${slots})
         AND NOT (isInsert AND status='ready') ORDER BY createdAt DESC,id DESC LIMIT 50`, ...ids);
-      const jobs = [...rows].map(({id,...job}) => job.status==='ready'
-        ? {...job,previewUrl:'/api/marketing/preview/'+id} : job);
+      const jobs = [...rows].map(({id,error,...job}) => job.status==='ready'
+        ? {...job,previewUrl:'/api/marketing/preview/'+id} : {...job,...(error?{error:errorText(error)}:{})});
       const insertConfigured = [...this.sql(`SELECT 1 FROM inserts WHERE owner IN (${slots}) LIMIT 1`, ...ids)].length > 0;
-      return Response.json({connected:insertConfigured || jobs.length > 0, insertConfigured, jobs});
+      return Response.json({connected:true,canPair:false,insertConfigured, jobs});
     }
-    const {id,owner,message,name,file,insert} = await req.json();
-    const result = this.sql(`INSERT OR IGNORE INTO clips VALUES(?,?,?,?,?,?,?,'queued')`,
-      id,owner,message,insert ? 'Вставка · ' + name : name,new Date().toISOString(),file,Number(insert));
+    if (req.method!=='POST') return new Response(null,{status:405});
+    if (path==='/pair') return this.pair();
+    if (path==='/command') return this.command(await req.json());
+    if (path!=='/enqueue') return new Response(null,{status:404});
+    const {id,owner,message,name,file,insert,group,error} = await req.json();
+    if (!this.ownerIds().includes(owner)) return ignored();
+    const groupKey=group?'g:'+group:'s:'+id;
+    const result = this.sql(`INSERT OR IGNORE INTO clips (id,owner,message,name,createdAt,file,isInsert,status,groupKey,progress,error) VALUES(?,?,?,?,?,?,?,?,?,0,?)`,
+      id,owner,message,insert ? 'Вставка · ' + name : name,new Date().toISOString(),file,Number(insert),error?'failed':'queued',groupKey,error);
     // Wake a pending job even if the previous webhook stopped just before setAlarm.
     if (!pullMode(this.env) && this.pending()) await this.ctx.storage.setAlarm(Date.now());
-    if (!result.rowsWritten) return new Response(null,{status:204});
-    return Response.json({method:'sendMessage',chat_id:owner,
-      text:insert ? 'Вставка принята на проверку.' : 'Видео принято. Статус и результат — в разделе «Реклама».'});
+    if (!result.rowsWritten) return ignored();
+    const j={id,owner,name,groupKey};
+    return this.reply(owner,(error?'#'+id+' '+name+': ошибка — '+errorText(error)
+      : insert?'Вставка принята · 0%.':group?'#'+id+' '+name+': принято в пачку.'
+      :'#'+id+' '+name+': видео принято · 0%. Скоро будет готово. Статус и результат — в разделе «Реклама».')+this.summary(j));
   }
 
   pending() {
@@ -52,7 +186,7 @@ export class VideoQueue {
   async preview(id,range) {
     const [job] = this.sql("SELECT owner FROM clips WHERE id=? AND status='ready' AND isInsert=0",id);
     const missing = () => new Response(null,{status:404});
-    if (!job || !owners(this.env).includes(job.owner)) return missing();
+    if (!job || !this.ownerIds().includes(job.owner)) return missing();
     const bucket = this.previewBucket, key = [...this.sql('SELECT previewKey FROM leases WHERE id=?',id)][0]?.previewKey || this.key(id);
     const headers = {'Accept-Ranges':'bytes','Content-Type':'video/mp4'};
     let options;
@@ -77,10 +211,10 @@ export class VideoQueue {
     if (pullMode(this.env)) return;
     const job = this.pending();
     if (!job) return;
-    this.sql("UPDATE clips SET status='processing' WHERE id=?",job.id);
-    let status = 'failed';
+    this.sql("UPDATE clips SET status='processing',progress=MAX(progress,10) WHERE id=?",job.id);
+    let status = 'failed', reason='render';
     try {
-      if (!owners(this.env).includes(job.owner)) return;
+      if (!this.ownerIds().includes(job.owner)) {reason='owner';return;}
       if (job.isInsert) {
         await this.render(job.file);
         this.sql(`INSERT INTO inserts VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE
@@ -88,7 +222,7 @@ export class VideoQueue {
           job.owner,job.message,job.file);
       } else {
         const [ad] = this.sql('SELECT file FROM inserts WHERE owner=? AND message<?',job.owner,job.message);
-        if (!ad) return;
+        if (!ad) {reason='missing_insert';return;}
         // A retry after a crash writes the same private key. No outbound delivery.
         const video = await this.render(job.file,ad.file);
         await this.previewBucket.put(this.key(job.id),video,{httpMetadata:{contentType:'video/mp4'}});
@@ -97,12 +231,12 @@ export class VideoQueue {
     } catch {
       // Never log Telegram URLs, media, or credentials.
     } finally {
-      this.sql("UPDATE clips SET status=?,file=NULL WHERE id=?",status,job.id);
+      await this.updateJob(job,status,status==='failed'?reason:null);
       if (!pullMode(this.env) && this.pending()) await this.ctx.storage.setAlarm(Date.now());
     }
   }
 
-  claim() {
+  async claim() {
     const now = Date.now();
     // Only one job at a time, including the advertising insert. Crash leases are retried.
     if ([...this.sql("SELECT 1 FROM leases l JOIN clips c ON c.id=l.id WHERE c.status='processing' AND l.expires>? LIMIT 1",now)].length)
@@ -112,14 +246,15 @@ export class VideoQueue {
       if (!job) return new Response(null,{status:204});
       const old = [...this.sql('SELECT attempts FROM leases WHERE id=?',job.id)][0];
       const ad = job.isInsert ? true : [...this.sql('SELECT file FROM inserts WHERE owner=? AND message<?',job.owner,job.message)][0];
-      if (!owners(this.env).includes(job.owner) || (old?.attempts || 0)>=3 || !ad) {
-        this.sql("UPDATE clips SET status='failed',file=NULL WHERE id=?",job.id);
+      if (!this.ownerIds().includes(job.owner) || (old?.attempts || 0)>=3 || !ad) {
+        await this.updateJob(job,'failed',!this.ownerIds().includes(job.owner)?'owner':!ad?'missing_insert':'retries');
         continue;
       }
       const nonce=crypto.randomUUID(), expires=now+15*60*1000;
       this.sql(`INSERT INTO leases (id,nonce,expires,attempts) VALUES(?,?,?,1)
         ON CONFLICT(id) DO UPDATE SET nonce=excluded.nonce,expires=excluded.expires,attempts=leases.attempts+1`,job.id,nonce,expires);
-      this.sql("UPDATE clips SET status='processing' WHERE id=?",job.id);
+      this.sql("UPDATE clips SET status='processing',progress=MAX(progress,10) WHERE id=?",job.id);
+      await this.notify(job.owner,'#'+job.id+' '+job.name+': обработка началась · '+Math.max(job.progress,10)+'%.'+this.summary(job));
       return Response.json({id:job.id,lease:nonce,insert:!!job.isInsert});
     }
     return new Response(null,{status:204});
@@ -129,13 +264,13 @@ export class VideoQueue {
     if (!/^[\w-]{36}$/.test(nonce || '')) return null;
     const job=[...this.sql(`SELECT c.* FROM clips c JOIN leases l ON c.id=l.id
       WHERE c.id=? AND c.status='processing' AND l.nonce=? AND l.expires>?`,id,nonce,Date.now())][0];
-    return job && owners(this.env).includes(job.owner) ? job : null;
+    return job && this.ownerIds().includes(job.owner) ? job : null;
   }
 
   async renderer(req,path) {
     const empty = status => new Response(null,{status});
     if (path==='/claim' && req.method==='POST') return this.claim();
-    const match=/^\/(\d{1,16})\/(source|ad|ready|failed)$/.exec(path);
+    const match=/^\/(\d{1,16})\/(source|ad|ready|failed|progress)$/.exec(path);
     if (!match) return empty(404);
     const [,id,action]=match, nonce=req.headers.get('X-Render-Lease');
     const job=this.leased(id,nonce);
@@ -144,12 +279,27 @@ export class VideoQueue {
       if (req.method!=='GET') return empty(405);
       const file=action==='source' ? job.file : !job.isInsert && [...this.sql('SELECT file FROM inserts WHERE owner=? AND message<?',job.owner,job.message)][0]?.file;
       if (!file) return empty(404);
-      const clip=await this.download(file);
+      let clip;
+      try { clip=await this.download(file); }
+      catch { return empty(502); }
+      if (!this.leased(id,nonce)) return empty(409);
       return new Response(clip,{headers:{'Content-Type':'application/octet-stream','Content-Length':String(clip.size)}});
     }
     if (req.method!=='POST') return empty(405);
-    if (action==='failed') {
-      this.sql("UPDATE clips SET status='failed',file=NULL WHERE id=?",id);
+    if (action==='progress' || action==='failed') {
+      // Only fixed stage values/error codes. Never expose diagnostic payloads or credentials.
+      if (Number(req.headers.get('Content-Length')||0)>512) return empty(413);
+      let value={};try {const body=await req.text();if(body.length>512)return empty(413);if(body)value=JSON.parse(body);}catch{return empty(400);}
+      if (!this.leased(id,nonce)) return empty(409);
+      if (action==='failed') {
+        await this.updateJob(job,'failed',Object.hasOwn(ERROR_TEXT,value?.code)?value.code:'render');
+        return empty(204);
+      }
+      if (![25,50,80,95].includes(value?.percent)) return empty(422);
+      if (value.percent>job.progress) {
+        this.sql("UPDATE clips SET progress=? WHERE id=? AND status='processing'",value.percent,id);
+        await this.notify(job.owner,'#'+id+' '+job.name+': '+value.percent+'% (этапы обработки).'+this.summary(job));
+      }
       return empty(204);
     }
     if (job.isInsert) {
@@ -161,14 +311,15 @@ export class VideoQueue {
       const blob=await req.blob();
       if (blob.size!==size) return empty(422);
       const key=this.key(id).replace(/\.mp4$/,'-'+nonce+'.mp4');
-      await this.previewBucket.put(key,blob,{httpMetadata:{contentType:'video/mp4'}});
+      try { await this.previewBucket.put(key,blob,{httpMetadata:{contentType:'video/mp4'}}); }
+      catch { if(this.leased(id,nonce))await this.updateJob(job,'failed','storage');return empty(204); }
       if (!this.leased(id,nonce)) {
         await this.previewBucket.delete(key);
         return empty(409);
       }
       this.sql('UPDATE leases SET previewKey=? WHERE id=? AND nonce=?',key,id,nonce);
     }
-    this.sql("UPDATE clips SET status='ready',file=NULL WHERE id=?",id);
+    await this.updateJob(job,'ready');
     return empty(204);
   }
 

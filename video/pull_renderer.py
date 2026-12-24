@@ -55,36 +55,60 @@ class Client:
         if not isinstance(job_id, int) or job_id < 0 or not isinstance(lease, str) or len(lease)!=36:
             raise ValueError('Invalid claim')
         prefix = '/' + str(job_id)
-        with tempfile.TemporaryDirectory() as work:
-            src, ad, out = (pathlib.Path(work)/x for x in ('source.mov','insert.mov','ready.mp4'))
-            source_status, source = self.request(prefix+'/source', lease=lease, limit=LIMIT)
-            if source_status != 200 or not source:
-                raise ValueError('Invalid source')
-            src.write_bytes(source)
-            if not is_insert:
-                ad_status, ad_data = self.request(prefix+'/ad', lease=lease, limit=LIMIT)
-                if ad_status != 200 or not ad_data:
-                    raise ValueError('Invalid insert')
-                ad.write_bytes(ad_data)
-            try:
-                validate(src, is_insert)
+        def report(stage, payload):
+            return self.request(prefix+'/'+stage, lease=lease, data=json.dumps(payload).encode(),
+                                method='POST',content_type='application/json')
+
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                src, ad, out = (pathlib.Path(work)/x for x in ('source.mov','insert.mov','ready.mp4'))
+                source_status, source = self.request(prefix+'/source', lease=lease, limit=LIMIT)
+                if source_status != 200 or not source:
+                    report('failed', {'code':'download'})
+                    return True
+                src.write_bytes(source)
+                if not is_insert:
+                    ad_status, ad_data = self.request(prefix+'/ad', lease=lease, limit=LIMIT)
+                    if ad_status != 200 or not ad_data:
+                        report('failed', {'code':'missing_insert'})
+                        return True
+                    ad.write_bytes(ad_data)
+                report('progress', {'percent':25})
+                try:
+                    validate(src, is_insert)
+                except Exception:
+                    report('failed', {'code':'invalid_insert' if is_insert else 'invalid_source'})
+                    return True
                 if is_insert:
                     output = b''
                 else:
-                    validate(ad, True)
-                    render(src, ad, out)
+                    try:
+                        validate(ad, True)
+                    except Exception:
+                        report('failed', {'code':'invalid_insert'})
+                        return True
+                    report('progress', {'percent':50})
+                    try:
+                        render(src, ad, out)
+                    except Exception:
+                        report('failed', {'code':'render'})
+                        return True
                     if not 0 < out.stat().st_size <= OUT_LIMIT:
-                        raise ValueError('Output too large')
+                        report('failed', {'code':'output_size'})
+                        return True
                     output = out.read_bytes()
-            except Exception:
-                # Validation/render failure only; network errors leave a retryable lease.
-                self.request(prefix+'/failed', lease=lease, data=b'', method='POST')
-                print(f'Job {job_id}: failed', flush=True)
+                report('progress', {'percent':80})
+                report('progress', {'percent':95})
+                self.request(prefix+'/ready', lease=lease, data=output, method='POST',
+                             content_type=None if is_insert else 'video/mp4')
+                print(f'Job {job_id}: finished', flush=True)
                 return True
-            self.request(prefix+'/ready', lease=lease, data=output, method='POST',
-                         content_type=None if is_insert else 'video/mp4')
-            print(f'Job {job_id}: ready', flush=True)
-            return True
+        except urllib.error.HTTPError as error:
+            if error.code == 409:
+                # The owner cancelled the job or the lease expired. Never submit stale output.
+                print(f'Job {job_id}: lease closed', flush=True)
+                return True
+            raise
 
 
 def main():

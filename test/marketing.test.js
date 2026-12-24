@@ -40,11 +40,13 @@ function fixture(t,extra={}) {
     }
   };
   const queue = new VideoQueue({id:'test',storage},env);
+  const sent=[];
+  queue.telegram = async (method,payload) => {sent.push({method,payload}); return true;};
   queue.render = async (file,ad) => {
     if (file==='file_4') throw new Error('Bad insert');
     if (ad) return new Blob([file,ad]).stream();
   };
-  return {env,files,queue,async run(){
+  return {env,files,queue,sent,async run(){
     assert.equal(storage.pending,true);
     storage.pending=false;
     await queue.alarm();
@@ -67,7 +69,8 @@ test('webhook rejects wrong secret, ignores non-owners, groups and mismatched pr
   await hook(env,3,{...insert,chat:{id:7,type:'group'}});
   await hook(env,4,{...insert,chat:{id:8,type:'private'}});
   await hook(env,5,{...insert,document:{file_id:'wrong',file_size:21_000_000,file_name:'a.mp4'}});
-  assert.deepEqual((await read()).jobs,[]);
+  const jobs=(await read()).jobs;
+  assert.equal(jobs.length,1);assert.equal(jobs[0].status,'failed');assert.match(jobs[0].error,/20 МБ/);
 });
 
 test('private preview, per-owner validated insert, replay protection and authenticated ranges',async t=>{
@@ -88,7 +91,7 @@ test('private preview, per-owner validated insert, replay protection and authent
   assert.equal(files.size,1);
   const {jobs}=await read();
   assert.deepEqual(jobs.map(j=>j.status),['ready','failed','failed']);
-  assert.deepEqual(Object.keys(jobs[0]).sort(),['createdAt','name','previewUrl','status']);
+  assert.deepEqual(Object.keys(jobs[0]).sort(),['createdAt','name','previewUrl','progress','status']);
   const url = root + jobs[0].previewUrl;
   const get = (range,pass=password) => worker.fetch(new Request(url,{headers:{
     'X-App-Request':'digital-goods','X-App-Password':pass,...(range ? {Range:range} : {})
@@ -181,4 +184,74 @@ test('free SQLite preview storage is private, chunked, and supports range reads'
   const range={offset:262140,length:20}; assert.deepEqual(await new Response((await bucket.get('example',{range})).body).bytes(),data.slice(range.offset,range.offset+range.length));
   assert.equal(await bucket.get('missing'),null);
   await bucket.delete('example'); assert.equal(await bucket.head('example'),null);
+});
+
+test('pairing is admin-authenticated, expiring, single-use, private, and does not drop pending messages',async t=>{
+  const {env,read,sent,queue}=fixture(t,{VIDEO_OWNER_IDS:''});
+  const pair=(pass=password)=>worker.fetch(new Request(root+'/api/marketing/pair',{method:'POST',
+    headers:{'X-App-Request':'digital-goods','X-App-Password':pass,'Content-Type':'application/json'},body:'{}'}),env);
+  assert.equal((await pair('bad')).status,401);
+  assert.equal(sent.length,0);
+  assert.equal((await read()).canPair,true);
+  assert.equal((await hook(env,1)).status,204);
+  const expired=await (await pair()).json();
+  queue.sql('UPDATE pairing SET expires=0 WHERE id=1');
+  assert.equal((await hook(env,99,{text:'/pair '+expired.code})).status,204);
+  const old=await (await pair()).json();
+  const next=await (await pair()).json();
+  assert.match(next.code,/^[a-f0-9]{32}$/);
+  assert.notEqual(old.code,next.code);
+  assert.deepEqual(sent[0].payload,{url:'https://digital-goods-service.zlotunsr-boiko.workers.dev/webhooks/marketing/telegram',
+    secret_token:secret,allowed_updates:['message'],max_connections:1,drop_pending_updates:false});
+  assert.equal(JSON.stringify(next).includes(env.VIDEO_BOT_TOKEN),false);
+  assert.equal((await hook(env,2,{text:'/pair '+old.code})).status,204);
+  assert.equal((await hook(env,3,{text:'/pair '+next.code,from:{id:9},chat:{id:9,type:'group'}})).status,204);
+  assert.equal((await hook(env,4,{text:'/pair '+next.code},'wrong')).status,403);
+  const response=await hook(env,5,{text:'/pair '+next.code});
+  assert.equal(response.status,200);assert.match((await response.json()).text,/Бот подключён/);
+  assert.equal((await read()).canPair,false);assert.equal((await read()).connected,true);
+  assert.equal((await pair()).status,409);
+  assert.equal((await hook(env,6,{text:'/pair '+next.code,from:{id:9},chat:{id:9,type:'private'}})).status,204);
+  assert.equal((await hook(env,7,{from:{id:9},chat:{id:9,type:'private'}})).status,204);
+  assert.equal((await hook(env,8)).status,200);
+  assert.equal((await read()).jobs.length,1);
+});
+
+test('batch percentages, partial success, failure reasons, cancellation and replay safety',async t=>{
+  const {env,queue,read,sent}=fixture(t,{VIDEO_RENDERER_MODE:'pull',VIDEO_RENDERER_SECRET:'separate-renderer-key-32-chars-or-more'});
+  queue.download=async id=>new Blob([id]);
+  const r=(path,lease=null,data=null,type='application/json')=>worker.fetch(new Request(root+'/internal/video-renderer'+path,{
+    method:'POST',headers:{Authorization:'Bearer '+env.VIDEO_RENDERER_SECRET,...(lease?{'X-Render-Lease':lease}:{}),...(data?{'Content-Type':type,'Content-Length':String(data.length)}:{})},...(data?{body:data}:{})
+  }),env);
+  await hook(env,1,{caption:'/insert'});
+  let claim=await (await r('/claim')).json();
+  assert.equal((await r('/1/ready',claim.lease)).status,204);
+  const batch={media_group_id:'12345'};
+  const first=await (await hook(env,2,batch)).json();
+  const second=await (await hook(env,3,batch)).json();
+  assert.match(first.text,/получено 1/);assert.match(second.text,/получено 2/);
+  await hook(env,4,batch);await hook(env,5,batch);
+  claim=await (await r('/claim')).json();
+  assert.equal(claim.id,2);
+  assert.equal((await r('/2/progress',claim.lease,'{"percent":50}')).status,204);
+  assert.match(sent.at(-1).payload.text,/50%/);
+  assert.equal((await read()).jobs.find(j=>j.name==='2.mov').progress,50);
+  assert.equal((await r('/2/ready',claim.lease,'fake-output','video/mp4')).status,204);
+  claim=await (await r('/claim')).json();assert.equal(claim.id,3);
+  assert.equal((await r('/3/failed',claim.lease,'{"code":"invalid_source"}')).status,204);
+  assert.match(sent.at(-1).payload.text,/Видео повреждено/);
+  claim=await (await r('/claim')).json();assert.equal(claim.id,4);
+  const foreign=await hook(env,6,{text:'/cancel all',from:{id:9},chat:{id:9,type:'private'}});
+  assert.equal(foreign.status,204);
+  const cancellation=await (await hook(env,7,{text:'/cancel'})).json();
+  assert.match(cancellation.text,/Отменено: 2/);
+  assert.equal((await r('/4/ready',claim.lease,'no','video/mp4')).status,409);
+  const byName=Object.fromEntries((await read()).jobs.map(j=>[j.name,j]));
+  assert.equal(byName['2.mov'].status,'ready');
+  assert.equal(byName['3.mov'].status,'failed');assert.match(byName['3.mov'].error,/1–180/);
+  assert.equal(byName['4.mov'].status,'cancelled');assert.equal(byName['5.mov'].status,'cancelled');
+  await hook(env,8);
+  assert.equal((await hook(env,7,{text:'/cancel'})).status,204);
+  assert.equal((await read()).jobs.find(j=>j.name==='8.mov').status,'queued');
+  assert.equal((await r('/claim')).status,200);
 });

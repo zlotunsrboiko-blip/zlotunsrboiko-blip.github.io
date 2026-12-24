@@ -6,7 +6,7 @@ const rendererSecret = env => /^[\w-]{32,256}$/.test(env.VIDEO_RENDERER_SECRET |
 
 function queue(env) {
   const bot = /^(\d+):[\w-]+$/.exec(env.VIDEO_BOT_TOKEN || '');
-  if (!bot || !(env.APP_PASSWORD?.length >= 16) || !env.VIDEO_QUEUE || (!env.VIDEO_PREVIEWS && !(pullMode(env) && env.VIDEO_PREVIEW_STORAGE === 'sqlite')) || !owners(env).length ||
+  if (!bot || !(env.APP_PASSWORD?.length >= 16) || !env.VIDEO_QUEUE || (!env.VIDEO_PREVIEWS && !(pullMode(env) && env.VIDEO_PREVIEW_STORAGE === 'sqlite')) ||
       !/^[\w-]{16,256}$/.test(env.VIDEO_WEBHOOK_SECRET || '') ||
       env.VIDEO_WEBHOOK_SECRET === env.APP_PASSWORD || (pullMode(env) && !rendererSecret(env))) return null;
   return env.VIDEO_QUEUE.getByName('telegram-' + bot[1]);
@@ -18,6 +18,13 @@ export async function marketingStatus(env) {
   const response = await service.fetch('https://video/status');
   if (!response.ok) throw new Error('Queue unavailable');
   return response.json();
+}
+
+// Called only from the already authenticated admin API, never from a public bot command.
+export async function marketingPair(env) {
+  const service = queue(env);
+  if (!service) return Response.json({error:'Не настроены секреты Telegram/рендера.'},{status:503});
+  return service.fetch('https://video/pair', {method:'POST'});
 }
 
 export async function marketingPreview(env,id,range) {
@@ -36,21 +43,27 @@ export async function videoWebhook(req, env, equalSecret, readJson) {
   const msg = update?.message, owner = msg?.from?.id;
   // Acknowledge ignored updates so Telegram does not keep redelivering them.
   const ignored = new Response(null, {status:204});
-  if (!Number.isSafeInteger(owner) || msg.from.is_bot || msg.chat?.type !== 'private' ||
-      msg.chat.id !== owner || !owners(env).includes(String(owner)) ||
-      !Number.isSafeInteger(update.update_id) || update.update_id < 0 ||
+  if (!Number.isSafeInteger(owner) || owner <= 0 || msg.from.is_bot || msg.chat?.type !== 'private' ||
+      msg.chat.id !== owner || !Number.isSafeInteger(update.update_id) || update.update_id < 0 ||
       !Number.isSafeInteger(msg.message_id) || msg.message_id <= 0) return ignored;
+  const command = String(msg.text || '').trim().slice(0,128);
+  if (command.startsWith('/')) return service.fetch('https://video/command',{method:'POST',body:JSON.stringify({
+    id:update.update_id,owner:String(owner),command
+  })});
   const file = msg.video || msg.document;
   const caption = String(msg.caption || '').trim(), insert = caption === '/insert';
-  if (!file || (!insert && caption.startsWith('/')) ||
-      !/^[\w-]{1,512}$/.test(file.file_id || '') ||
-      !Number.isSafeInteger(file.file_size) || file.file_size <= 0 || file.file_size > 20_000_000 ||
-      !(file.mime_type === 'video/mp4' || file.mime_type === 'video/quicktime' ||
-        /\.(mov|mp4)$/i.test(file.file_name || ''))) return ignored;
+  if (!file || (!insert && caption.startsWith('/'))) return ignored;
+  let error = null;
+  if (!Number.isSafeInteger(file.file_size) || file.file_size <= 0) error = 'unknown_size';
+  else if (file.file_size > 20_000_000) error = 'source_size';
+  else if (!(file.mime_type === 'video/mp4' || file.mime_type === 'video/quicktime' ||
+        /\.(mov|mp4)$/i.test(file.file_name || ''))) error = 'format';
+  else if (!/^[\w-]{1,512}$/.test(file.file_id || '')) error = 'invalid_file';
+  const group = !insert && /^\d{1,32}$/.test(msg.media_group_id || '') ? String(msg.media_group_id) : null;
   return service.fetch('https://video/enqueue', {method:'POST', body:JSON.stringify({
     id:update.update_id, owner:String(owner), message:msg.message_id,
-    name:String(file.file_name || 'Видео ' + msg.message_id).slice(0,100),
-    file:file.file_id, insert,
+    name:String(file.file_name || 'Видео ' + msg.message_id).replace(/[\x00-\x1f\x7f]/g,' ').slice(0,100),
+    file:error?null:file.file_id, insert, group, error,
   })});
 }
 
@@ -65,7 +78,8 @@ export async function videoRenderer(req, env, equalSecret) {
   const path = new URL(req.url).pathname.slice('/internal/video-renderer'.length);
   if (!((path === '/claim' && req.method === 'POST') ||
     (/^\/\d{1,16}\/(source|ad)$/.test(path) && req.method === 'GET') ||
-    (/^\/\d{1,16}\/(ready|failed)$/.test(path) && req.method === 'POST'))) return denied(404);
+    (/^\/\d{1,16}\/(ready|failed|progress)$/.test(path) && req.method === 'POST'))) return denied(404);
+  if (/\/(failed|progress)$/.test(path) && Number(req.headers.get('Content-Length') || 0)>512) return denied(413);
   const headers = new Headers();
   for (const name of ['X-Render-Lease','Content-Type','Content-Length']) {
     const value = req.headers.get(name); if (value) headers.set(name,value);
