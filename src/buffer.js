@@ -11,8 +11,9 @@ function clean(message,token){return typeof message==='string'?message.split(tok
 async function call(env,fetcher,url,options,mutation=false){
   const token=key(env);
   let response;
-  try { response=await fetcher(url,{...options,redirect:'error',headers:{...options.headers,Authorization:'Bearer '+token},signal:AbortSignal.timeout(60000)}); }
-  catch{throw new BufferError(mutation?'Нет подтверждения от Buffer. Проверьте очередь перед повтором.':'Не удалось связаться с Buffer.',502,mutation);}
+  try { response=await fetcher.call(globalThis,url,{...options,redirect:'manual',headers:{...options.headers,Authorization:'Bearer '+token},signal:AbortSignal.timeout(60000)}); }
+  catch(error){const m=String(error?.message||'');const reason=/illegal invocation/i.test(m)?'вызов fetch':/timeout|abort/i.test(m)?'тайм-аут':/dns|resolve/i.test(m)?'DNS':/network|connect|fetch failed/i.test(m)?'сеть':/not a function/i.test(m)?'несовместимость среды':'сбой подключения';throw new BufferError(mutation?'Нет подтверждения от Buffer. Проверьте очередь перед повтором.':'Не удалось связаться с Buffer ('+reason+').',502,mutation);}
+  if(response.status>=300&&response.status<400)throw new BufferError('Buffer перенаправил запрос (HTTP '+response.status+').',502,mutation);
   let result;try{result=await response.json();}catch{throw new BufferError('Buffer вернул непонятный ответ. Проверьте кабинет.',502,mutation);}
   if(!response.ok||result.errors?.length){
     const detail=clean(result.errors?.[0]?.message||result.message||result.error,token);
