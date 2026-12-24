@@ -1,3 +1,4 @@
+import {BufferError,bufferChannels,bufferSubmit} from './buffer.js';
 import {marketingStatus, marketingPreview, marketingPair, marketingDirectUpload} from './marketing.js';
 import {Inventory, StoreError} from './inventory.js';
 import {SupplierError,supplierAccount,supplierProducts} from './supplier.js';
@@ -104,6 +105,14 @@ export async function handleApi(req, env, fetcher = fetch) {
       if(!(env.APP_PASSWORD?.length>=16))throw new ApiError('Прямая загрузка недоступна.',503);
       const response=await marketingDirectUpload(req,env,body);
       return new Response(response.body,{status:response.status,headers:{...securityHeaders,'Content-Type':'application/json; charset=utf-8'}});
+    }
+    if (route === '/api/marketing/buffer/channels' && req.method === 'GET') {
+      if (!(env.APP_PASSWORD?.length>=16)) throw new ApiError('Buffer недоступен.',503);
+      return json(await bufferChannels(env,fetcher));
+    }
+    if (route === '/api/marketing/buffer/submit' && req.method === 'POST') {
+      if (!(env.APP_PASSWORD?.length>=16)) throw new ApiError('Buffer недоступен.',503);
+      return json(await bufferSubmit(await body(req),env,fetcher));
     }
     const preview = /^\/api\/marketing\/preview\/(\d{1,16})$/.exec(route);
     if (preview && req.method === 'GET') {
@@ -317,7 +326,7 @@ export async function handleApi(req, env, fetcher = fetch) {
     }
     throw new ApiError('Метод не найден.', 404);
   } catch (error) {
-    const known=error instanceof ApiError||error instanceof StoreError||error instanceof SupplierError||error instanceof SessionError||error instanceof StockError;
+    const known=error instanceof BufferError||error instanceof ApiError||error instanceof StoreError||error instanceof SupplierError||error instanceof SessionError||error instanceof StockError;
     return json({error:known?error.message:'Не удалось обработать запрос.', uncertain: !!error.uncertain},known?error.status:500);
   }
 }

@@ -12,7 +12,7 @@ window.marketingWorkspace=(()=>{
           <section class="mk-card mk-queue"><div class="mk-card-title"><div><h2>Очередь роликов</h2></div><button class="mk-btn" id="mk-refresh" type="button" aria-label="Обновить очередь">↻</button></div><div id="mk-counts" class="mk-counts"><div><b>—</b><span>В очереди</span></div><div><b>—</b><span>В работе</span></div><div><b>—</b><span>Готово</span></div></div><div id="mk-jobs" class="mk-jobs" aria-live="polite"><p class="mk-muted">Загрузка задач…</p></div></section>
           <section class="mk-card mk-preview"><h2>Рекламная вставка</h2><div class="mk-stage" aria-label="Схема: затемнённый стоп-кадр и вставка в центре"><div class="mk-stage-back"></div><div class="mk-interlude"><span>ВСТАВКА</span><strong>YOUR<br>AD</strong><small>MP4 / MOV</small></div><div class="mk-stage-index">9:16</div></div><div class="mk-timeline" aria-label="Начало, вставка, продолжение"><span></span><i></i><span></span></div><div class="mk-meta"><span>Стоп-кадр · 50%</span><span>Затемнение + blur</span></div><p class="mk-muted" id="mk-insert">Файл вставки пока не подключён.</p></section>
           <section class="mk-card mk-input"><h2>Telegram</h2><p class="mk-muted">Отправьте боту MP4 или MOV с разрешённым к использованию материалом. Длительность не ограничена заранее; облачный Telegram Bot API скачивает до 20 МБ на файл. Чтобы заменить рекламу, нажмите в боте «Заменить рекламу» или отправьте <code>/insert</code>, затем пришлите один файл. Подпись не нужна, можно поделиться из галереи.</p><div id="mk-bot-state" class="mk-pill">Ожидает подключения</div><div id="mk-pair" hidden><button type="button" class="mk-btn" id="mk-pair-btn">Подключить Telegram</button><p class="mk-muted" id="mk-pair-message"></p></div><p class="mk-muted">Команды: /status, /cancel, /cancel all.</p><div id="mk-upload" hidden><h3>Загрузка с устройства</h3><p class="mk-muted">Для крупных файлов, которые Telegram Bot API не скачивает.</p><select id="mk-upload-kind" aria-label="Тип файла"><option value="source">Обычное видео</option><option value="insert">Рекламная вставка</option></select><input id="mk-upload-file" type="file" accept="video/mp4,video/quicktime,.mp4,.mov" aria-label="Видеофайл"><div class="mk-upload-actions"><button class="mk-btn" id="mk-upload-send" type="button">Загрузить</button><button class="mk-btn" id="mk-upload-cancel" type="button" disabled>Отмена</button></div><p class="mk-muted" id="mk-upload-progress" role="status"></p></div></section>
-          <section class="mk-card mk-output"><h2>Готовое видео</h2><p class="mk-muted">Выберите готовый ролик в очереди. Видео загружается только по запросу. Публикация отключена.</p><div id="mk-player" aria-live="polite"></div></section>
+          <section class="mk-card mk-output"><h2>Готовое видео</h2><p class="mk-muted">Выберите готовый ролик в очереди. Видео загружается только по запросу. Выберите ролик, чтобы создать черновик или запланировать публикацию в Buffer.</p><div id="mk-player" aria-live="polite"></div></section>
         </div><p id="mk-error" class="mk-error" role="status"></p>
       </div>`;
     panel.querySelector('#mk-refresh').addEventListener('click',refresh);
@@ -26,9 +26,52 @@ window.marketingWorkspace=(()=>{
     player.replaceChildren(h('p','mk-muted','Загрузка видео…'));
     try{const blob=await request(job.previewUrl,{blob:true});if(seq!==previewGeneration||!view())return;
       mediaUrl=URL.createObjectURL(blob);const video=h('video','mk-video');video.controls=true;video.playsInline=true;video.preload='metadata';video.src=mediaUrl;
-      const title=h('p','mk-muted',job.name||'Видео');const close=h('button','mk-play','Закрыть');close.type='button';close.addEventListener('click',clearPreview);player.replaceChildren(title,video,close);
+      const title=h('p','mk-muted',job.name||'Видео');const close=h('button','mk-play','Закрыть');close.type='button';close.addEventListener('click',clearPreview);player.replaceChildren(title,video,close);attachBuffer(player,job,seq);
       player.scrollIntoView({block:'nearest'});
     }catch(e){if(seq===previewGeneration&&view())player.replaceChildren(h('p','mk-error',e.message));}
+  }
+  async function attachBuffer(player,job,seq){
+    const box=h('section','mk-buffer');
+    box.append(h('h3','','Публикация · Buffer'),h('p','mk-muted','Проверяем каналы…'));player.append(box);
+    try{
+      const data=await request('/api/marketing/buffer/channels');if(seq!==previewGeneration||!view())return;
+      box.replaceChildren(h('h3','','Публикация · Buffer'));
+      if(!data.configured){box.append(h('p','mk-muted','Buffer не настроен.'));return;}
+      const channels=(data.channels||[]).filter(c=>!c.disconnected&&!c.locked);
+      if(!channels.length){box.append(h('p','mk-muted','Нет доступных каналов. Проверьте подключения в Buffer.'));return;}
+      const names={instagram:'Instagram',tiktok:'TikTok',youtube:'YouTube'};
+      const form=h('form','mk-buffer-form'),checks=[];
+      for(const c of channels){const label=h('label','mk-buffer-check'),input=h('input');input.type='checkbox';input.value=c.id;label.append(input,h('span','',names[c.service]+' · '+c.name+(c.paused?' (пауза)':'')));checks.push({input,c});form.append(label);}
+      const title=h('input','mk-buffer-field');title.placeholder='Заголовок для YouTube';title.maxLength=100;title.setAttribute('aria-label','Заголовок для YouTube');
+      const caption=h('textarea','mk-buffer-field');caption.rows=3;caption.maxLength=2000;caption.placeholder='Описание и хэштеги';caption.setAttribute('aria-label','Описание');
+      const makeCheck=text=>{const label=h('label','mk-buffer-check'),input=h('input');input.type='checkbox';label.append(input,h('span','',text));return {label,input};};
+      const ai=makeCheck('Содержит материалы, созданные ИИ'),promotional=makeCheck('Реклама своего бизнеса в TikTok');promotional.input.checked=true;
+      const note=h('p','mk-muted','Черновик не публикуется. Очередь использует расписание каждого канала, указанное в Buffer.');
+      const status=h('p','mk-muted');status.setAttribute('role','status');
+      const draft=h('button','mk-btn','Сохранить черновик'),queue=h('button','mk-btn','Поставить в очередь');draft.type=queue.type='button';
+      const actions=h('div','mk-upload-actions');actions.append(draft,queue);
+      form.append(title,caption,ai.label,promotional.label,note,actions,status);box.append(form);
+      form.addEventListener('submit',e=>e.preventDefault());
+      const submit=async mode=>{
+        const chosen=checks.filter(x=>x.input.checked);
+        if(!chosen.length){status.textContent='Выберите каналы.';return;}
+        if(chosen.some(x=>x.c.service==='youtube')&&!title.value.trim()){status.textContent='Укажите заголовок для YouTube.';return;}
+        const channelsText=chosen.map(x=>names[x.c.service]+' · '+x.c.name).join(', ');
+        if(!confirm((mode==='draft'?'Передать видео в Buffer как черновик? ':'Запланировать публикацию в ближайшее время по расписанию Buffer? ')+channelsText))return;
+        draft.disabled=queue.disabled=true;status.textContent='Передаём готовое видео…';
+        try{
+          const result=await request('/api/marketing/buffer/submit',{method:'POST',body:JSON.stringify({jobId:String(job.previewUrl.split('/').pop()),channelIds:chosen.map(x=>x.c.id),text:caption.value,title:title.value,mode,confirmed:true,ai:ai.input.checked,promotional:promotional.input.checked})});
+          const rows=result.results||[];status.replaceChildren();
+          for(const row of rows){
+            const line=h('div',row.ok?'mk-muted':'mk-error',(names[row.service]||row.service)+' · '+row.channel+': '+(row.ok?(mode==='draft'?'Черновик сохранён':row.dueAt?'Запланировано на '+new Date(row.dueAt).toLocaleString('ru-RU'):'Принято Buffer'):row.error));status.append(line);
+            if(row.ok||row.uncertain){const item=checks.find(x=>x.c.id===row.channelId);if(item){item.input.checked=false;item.input.disabled=true;}}
+          }
+          if(!rows.length)status.textContent='Ответ пуст. Проверьте Buffer перед повтором.';
+        }catch(e){status.textContent=e.message+' Проверьте Buffer перед повторной отправкой.';if(e.uncertain)for(const x of chosen){x.input.checked=false;x.input.disabled=true;}}
+        finally{draft.disabled=queue.disabled=false;}
+      };
+      draft.addEventListener('click',()=>submit('draft'));queue.addEventListener('click',()=>submit('queue'));
+    }catch(e){if(seq===previewGeneration&&view())box.replaceChildren(h('h3','','Публикация · Buffer'),h('p','mk-error',e.message));}
   }
   async function pair(){
     if(!view())return;
