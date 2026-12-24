@@ -11,9 +11,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from server import validate, render
+from server import validate, render, RenderTimeoutError, OutputLimitError
 
-LIMIT = 20_000_000
+LIMIT = 20 * 1024 * 1024
 OUT_LIMIT = 30_000_000
 
 
@@ -94,6 +94,12 @@ class Client:
                     report('progress', {'percent':50})
                     try:
                         render(src, ad, out)
+                    except RenderTimeoutError:
+                        report('failed', {'code':'render_timeout'})
+                        return True
+                    except OutputLimitError:
+                        report('failed', {'code':'output_size'})
+                        return True
                     except Exception:
                         report('failed', {'code':'render'})
                         return True

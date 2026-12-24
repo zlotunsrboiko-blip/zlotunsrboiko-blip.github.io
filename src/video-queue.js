@@ -2,13 +2,14 @@ import {owners, pullMode, telegramPollMode} from './marketing.js';
 
 const ERROR_TEXT = Object.freeze({
   unknown_size:'Telegram не указал размер файла. Отправьте видео как MP4 или MOV.',
-  source_size:'Файл больше 20 МБ. Сожмите его и отправьте повторно.',
+  source_size:'Облачный Telegram Bot API (getFile) позволяет скачать не более 20 МБ (20 971 520 байт). Сожмите файл или разделите его; это ограничение Telegram, а не длительности видео.',
   format:'Формат не поддерживается. Нужен MP4 или MOV.',
   invalid_file:'Telegram передал некорректный файл. Пришлите его повторно.',
   missing_insert:'Нет проверенной рекламной вставки. Отправьте MP4/MOV с подписью /insert.',
-  invalid_source:'Видео повреждено, слишком длинное или неподдерживаемое (1–180 с, до 4096×2160 пикселей).',
-  invalid_insert:'Вставка повреждена или не соответствует ограничениям (0,5–10 с, до 4096×2160 пикселей).',
+  invalid_source:'Видео повреждено, нет видеопотока или формат/разрешение превышают возможности текущего рендерера (до 8,85 млн пикселей/кадр).',
+  invalid_insert:'Вставка повреждена, нет видеопотока или формат/разрешение превышают возможности текущего рендерера (до 8,85 млн пикселей/кадр).',
   output_size:'Результат не помещается в лимит 30 МБ. Сожмите исходник или уменьшите разрешение.',
+  render_timeout:'Рендерер не завершил обработку за 4 минуты текущего вычислительного сеанса. Уменьшите разрешение или повторите после увеличения вычислительных ресурсов.',
   render:'Ошибка кодирования видео. Попробуйте перекодировать исходник в MP4 H.264.',
   download:'Не удалось скачать видео из Telegram. Пришлите файл повторно.',
   storage:'Хранилище результатов заполнено (до 100 МБ в тестовом режиме).',
@@ -264,15 +265,15 @@ export class VideoQueue {
       if (this.ownerIds().length || !row || row.expires<Date.now() || row.digest!==hashed) return ignored();
       this.sql('INSERT INTO paired_owner VALUES(1,?)',owner);
       this.sql('DELETE FROM pairing WHERE id=1');
-      return this.reply(owner,'Бот подключён! Нажмите «Заменить рекламу» или отправьте /insert, затем пришлите вставку одним файлом (0,5–10 с). После её проверки пришлите обычное видео или альбом. Ролики останутся в закрытом разделе «Реклама».',true);
+      return this.reply(owner,'Бот подключён! Нажмите «Заменить рекламу» или отправьте /insert, затем пришлите вставку одним файлом (MP4/MOV, без фиксированного ограничения длительности). После её проверки пришлите обычное видео или альбом. Ролики останутся в закрытом разделе «Реклама».',true);
     }
     if (!this.ownerIds().includes(owner)) return ignored();
     if (!this.sql('INSERT OR IGNORE INTO commands VALUES(?)',id).rowsWritten) return ignored();
     if (command==='/start' || command==='/help' || pairing)
-      return this.reply(owner,'Пришлите MP4/MOV до 20 МБ или альбом. «Заменить рекламу» или /insert — следующий файл станет рекламной вставкой. /status — прогресс, /cancel — отменить замену или последнюю пачку, /cancel all — отмена всех незавершённых, /cancel <ID> — конкретный ролик.',true);
+      return this.reply(owner,'Пришлите MP4/MOV или альбом. Облачный API Telegram допускает скачивание до 20 МБ на файл; фиксированного ограничения длительности нет. «Заменить рекламу» или /insert — следующий файл станет рекламной вставкой. /status — прогресс, /cancel — отменить замену или последнюю пачку, /cancel all — отмена всех незавершённых, /cancel <ID> — конкретный ролик.',true);
     if(command==='/insert'){
       this.sql('INSERT OR REPLACE INTO insert_mode VALUES(?,?)',owner,Date.now()+30*60*1000);
-      return this.reply(owner,'Готов к принятию рекламной вставки (30 минут). Пришлите один MP4/MOV (0,5–10 с, до 20 МБ), подпись не нужна. Обычная пересылка из галереи подходит. /cancel — выйти из режима.',true);
+      return this.reply(owner,'Готов к принятию рекламной вставки (30 минут). Пришлите один MP4/MOV любой длительности (до 20 МБ по лимиту облачного API Telegram), подпись не нужна. Обычная пересылка из галереи подходит. /cancel — выйти из режима.',true);
     }
     if (command==='/status') {
       const rows=[...this.sql('SELECT * FROM clips WHERE owner=? ORDER BY createdAt DESC,id DESC LIMIT 10',owner)];
@@ -524,7 +525,7 @@ export class VideoQueue {
       {method:'POST',body:new URLSearchParams({file_id:id}),redirect:'error',signal:AbortSignal.timeout(60000)});
     const {ok,result} = await info.json();
     if (!ok || !/^[\w-]+\/[\w-]+\.[\w]+$/.test(result.file_path) ||
-        !Number.isSafeInteger(result.file_size) || result.file_size < 1 || result.file_size > 20_000_000)
+        !Number.isSafeInteger(result.file_size) || result.file_size < 1 || result.file_size > 20 * 1024 * 1024)
       throw new Error('Invalid file');
     const response = await fetch(`https://api.telegram.org/file/bot${this.env.VIDEO_BOT_TOKEN}/${result.file_path}`,
       {redirect:'error',signal:AbortSignal.timeout(60000)});

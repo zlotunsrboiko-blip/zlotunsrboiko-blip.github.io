@@ -1,5 +1,5 @@
 """FFmpeg mid-roll freeze overlay; clip input and insert must be authorized media."""
-import argparse, pathlib, tempfile, subprocess, json
+import argparse, pathlib, tempfile, subprocess, json, math
 from render import probe, run
 
 def overlay(src, ad, out):
@@ -7,7 +7,7 @@ def overlay(src, ad, out):
     if out.resolve() in (src.resolve(),ad.resolve()): raise ValueError('Output must differ from inputs')
     meta,admeta=probe(src),probe(ad)
     length=float(meta['format']['duration']); adlength=float(admeta['format']['duration'])
-    if not 1<=length<=180 or not 0.5<=adlength<=30: raise ValueError('Unsupported clip duration')
+    if not all(math.isfinite(x) and x>0 for x in (length,adlength)): raise ValueError('Invalid clip duration')
     split=round(length*15)/30
     vnorm="scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30"
     with tempfile.TemporaryDirectory() as work:

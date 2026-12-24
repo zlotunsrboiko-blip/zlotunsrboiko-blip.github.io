@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Local preview renderer: authorized video + a supplied interlude; no network or publication."""
-import argparse, json, subprocess, pathlib, tempfile
+import argparse, json, subprocess, pathlib, tempfile, math
 
 def run(*args):
     subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -14,7 +14,7 @@ def render(src, insert, out):
     meta=probe(src); ad=probe(insert)
     duration=float(meta['format']['duration'])
     ad_duration=float(ad['format']['duration'])
-    if not 1<=duration<=180 or not 0.5<=ad_duration<=10: raise ValueError('Unsupported clip duration')
+    if not all(math.isfinite(x) and x>0 for x in (duration,ad_duration)): raise ValueError('Invalid clip duration')
     with tempfile.TemporaryDirectory() as work:
         paths=[]
         for i,(p,start,length,info) in enumerate([(src,0,duration/2,meta),(insert,0,ad_duration,ad),(src,duration/2,duration/2,meta)]):

@@ -1,5 +1,6 @@
 """Private, network-isolated FFmpeg endpoint. Never receives bot credentials."""
 import json
+import math
 import os
 import pathlib
 import shutil
@@ -9,7 +10,7 @@ import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-LIMIT = 20_000_000
+LIMIT = 20 * 1024 * 1024
 
 
 def validate(path, insert):
@@ -19,9 +20,16 @@ def validate(path, insert):
         '-of', 'json', str(path)], timeout=12, stderr=subprocess.DEVNULL))
     duration = float(info['format']['duration'])
     video = next(s for s in info['streams'] if s['codec_type'] == 'video')
-    low, high = (0.5, 10) if insert else (1, 180)
-    if not low <= duration <= high or not 0 < video['width'] * video['height'] <= 4096 * 2160:
+    if not math.isfinite(duration) or duration<=0 or not 0 < video['width'] * video['height'] <= 4096 * 2160:
         raise ValueError()
+
+
+class RenderTimeoutError(ValueError):
+    pass
+
+
+class OutputLimitError(ValueError):
+    pass
 
 
 def render(source, insert, output):
@@ -29,11 +37,15 @@ def render(source, insert, output):
                           start_new_session=True, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as proc:
         try:
-            if proc.wait(timeout=240) or not 0 < output.stat().st_size <= 30_000_000:
+            result=proc.wait(timeout=240)
+            if result or not output.exists() or output.stat().st_size<=0:
                 raise ValueError()
+            if output.stat().st_size>30_000_000:
+                raise OutputLimitError()
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
-            raise ValueError()
+            proc.wait()
+            raise RenderTimeoutError()
 
 
 class Handler(BaseHTTPRequestHandler):

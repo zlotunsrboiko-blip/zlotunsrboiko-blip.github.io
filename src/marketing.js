@@ -97,8 +97,8 @@ async function forwardUpdate(service,update) {
   if (!file || (!insert && caption.startsWith('/'))) return ignored;
   let error = null;
   if (!Number.isSafeInteger(file.file_size) || file.file_size <= 0) error = 'unknown_size';
-  else if (file.file_size > 20_000_000) error = 'source_size';
-  else if (!(file.mime_type === 'video/mp4' || file.mime_type === 'video/quicktime' ||
+  else if (file.file_size > 20 * 1024 * 1024) error = 'source_size';
+  else if (!(msg.video || file.mime_type === 'video/mp4' || file.mime_type === 'video/quicktime' ||
         /\.(mov|mp4)$/i.test(file.file_name || ''))) error = 'format';
   else if (!/^[\w-]{1,512}$/.test(file.file_id || '')) error = 'invalid_file';
   const group = !insert && /^\d{1,32}$/.test(msg.media_group_id || '') ? String(msg.media_group_id) : null;

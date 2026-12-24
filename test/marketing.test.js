@@ -251,7 +251,7 @@ test('batch percentages, partial success, failure reasons, cancellation and repl
   assert.equal((await r('/4/ready',claim.lease,'no','video/mp4')).status,409);
   const byName=Object.fromEntries((await read()).jobs.map(j=>[j.name,j]));
   assert.equal(byName['2.mov'].status,'ready');
-  assert.equal(byName['3.mov'].status,'failed');assert.match(byName['3.mov'].error,/1–180/);
+  assert.equal(byName['3.mov'].status,'failed');assert.match(byName['3.mov'].error,/Видео повреждено/);
   assert.equal(byName['4.mov'].status,'cancelled');assert.equal(byName['5.mov'].status,'cancelled');
   await hook(env,8);
   assert.equal((await hook(env,7,{text:'/cancel'})).status,204);
@@ -417,4 +417,16 @@ test('new RSA recovery proof enforces possession, expiry, generation closure, an
   assert.equal((await poll('/restore-poll')).status,204);
   assert.equal((await hook(env,6,{},wh)).status,404);
   assert.equal((await read()).transport,'poll');
+});
+
+test('Telegram size boundary follows official getFile 20 MiB and no video duration rejection in webhook',async t=>{
+  const {env,read}=fixture(t);
+  const a=await hook(env,1,{caption:'/insert',document:{file_id:'big_ok',file_size:20*1024*1024,file_name:'long.mov',mime_type:'video/quicktime',duration:90}});
+  assert.equal(a.status,200);assert.match((await a.json()).text,/Вставка принята/);
+  const b=await hook(env,2,{video:{file_id:'big_no',file_size:20*1024*1024+1,duration:1}});
+  assert.match((await b.json()).text,/Telegram Bot API/);
+  const c=await hook(env,3,{video:{file_id:'video_no_mime',file_size:1000,duration:300},document:null});
+  assert.match((await c.json()).text,/видео принято/);
+  const jobs=(await read()).jobs;assert.equal(jobs.find(j=>j.name==='Вставка · long.mov').status,'queued');
+  assert.equal(jobs.find(j=>j.name==='Видео 2').status,'failed');
 });
