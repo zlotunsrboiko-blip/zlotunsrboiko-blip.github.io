@@ -430,3 +430,24 @@ test('Telegram size boundary follows official getFile 20 MiB and no video durati
   const jobs=(await read()).jobs;assert.equal(jobs.find(j=>j.name==='Вставка · long.mov').status,'queued');
   assert.equal(jobs.find(j=>j.name==='Видео 2').status,'failed');
 });
+
+test('renderer diagnostics is read-only and private; retry of owned active lease preserves queue and rejects stale output',async t=>{
+  const {env,queue,read}=fixture(t,{VIDEO_RENDERER_MODE:'pull',VIDEO_RENDERER_SECRET:'separate-renderer-key-32-chars-or-more'});
+  queue.download=async id=>new Blob([id]);
+  const req=(path,method='POST',lease=null,body=null,token=env.VIDEO_RENDERER_SECRET)=>worker.fetch(new Request(root+'/internal/video-renderer'+path,{
+    method,headers:{Authorization:'Bearer '+token,...(lease?{'X-Render-Lease':lease}:{}),
+    ...(body?{'Content-Type':'application/json','Content-Length':String(body.length)}:{})},...(body?{body}:{})
+  }),env);
+  assert.equal((await req('/diagnostics','GET',null,null,'wrong')).status,403);
+  await hook(env,1,{caption:'/insert'});
+  let claim=await (await req('/claim')).json();
+  const first=(await (await req('/diagnostics','GET')).json()).active[0];
+  assert.equal(first.progress,10);assert.equal(first.stage,'claimed');assert.equal(first.attempts,1);
+  assert.equal((await req('/1/retry','POST',claim.lease,'{}')).status,204);
+  assert.equal((await req('/1/ready','POST',claim.lease)).status,409);
+  claim=await (await req('/claim')).json();
+  assert.equal((await (await req('/diagnostics','GET')).json()).active[0].attempts,2);
+  assert.equal((await req('/1/ready','POST',claim.lease)).status,204);
+  assert.equal((await read()).insertConfigured,true);
+  assert.equal((await (await req('/diagnostics','GET')).json()).active.length,0);
+});

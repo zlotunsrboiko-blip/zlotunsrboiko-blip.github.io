@@ -57,10 +57,16 @@ class HttpClient:
         if payload is not None: headers['Content-Type']='application/json'
         data=json.dumps(payload,ensure_ascii=False).encode() if payload is not None else (b'' if method=='POST' else None)
         req=urllib.request.Request(url,data=data,headers=headers,method=method)
+        deadline=time.monotonic()+timeout
         with self.opener.open(req,timeout=timeout) as response:
-            value=response.read(limit+1)
-            if len(value)>limit: raise ValueError('Response limit exceeded')
-            return response.status,value
+            value=bytearray()
+            while len(value)<=limit:
+                if time.monotonic()>deadline:raise TimeoutError('Network response exceeded deadline')
+                part=response.read(min(65536,limit+1-len(value)))
+                if not part:break
+                value.extend(part)
+            if len(value)>limit:raise ValueError('Response limit exceeded')
+            return response.status,bytes(value)
 
 
 class TelegramAPI:
@@ -99,7 +105,7 @@ class TelegramAPI:
         path=info.get('file_path','')
         if not isinstance(size,int) or not 1<=size<=LIMIT or not re.fullmatch(r'[\w-]+/[\w-]+\.[\w]+',path,flags=re.ASCII):
             raise ValueError('Telegram file outside limits')
-        status,data=self.http.request('https://api.telegram.org/file/bot'+self.token+'/'+path,method='GET',limit=LIMIT)
+        status,data=self.http.request('https://api.telegram.org/file/bot'+self.token+'/'+path,method='GET',limit=LIMIT,timeout=90)
         if status != 200 or len(data)!=size:raise ValueError('Telegram file download incomplete')
         return data
 
@@ -196,10 +202,22 @@ class PollingRenderer(Client):
         self.telegram=telegram
 
     def fetch_input(self,prefix,which,lease):
+        print('Requesting '+which+' reference',flush=True)
         status,value=self.request(prefix+'/'+which+'-id',lease=lease)
         if status!=200:return status,value
         file_id=json.loads(value)['fileId']
-        return 200,self.telegram.download(file_id)
+        print('Downloading '+which+' from Telegram',flush=True)
+        for attempt in range(3):
+            try:
+                data=self.telegram.download(file_id)
+                print(which+' download complete: '+str(len(data))+' bytes',flush=True)
+                return 200,data
+            except urllib.error.HTTPError as error:
+                if error.code not in (429,500,502,503,504) or attempt==2:raise
+            except (OSError,urllib.error.URLError):
+                if attempt==2:raise
+            print(which+' download retry',flush=True)
+            time.sleep(2**(attempt+1))
 
 
 def bootstrap(worker,renderer_secret,private_key,output,http=None):

@@ -41,11 +41,20 @@ class Client:
         if content_type:
             headers['Content-Type'] = content_type
         req = urllib.request.Request(self.base+path, data=data, method=method, headers=headers)
-        with self.opener.open(req, timeout=100) as response:
-            value = response.read(limit+1)
-            if len(value) > limit:
-                raise ValueError('Response too large')
-            return response.status, value
+        timeout=100 if path.endswith('/ready') else 40
+        attempts=3 if lease else 1
+        for attempt in range(attempts):
+            try:
+                with self.opener.open(req, timeout=timeout) as response:
+                    value = response.read(limit+1)
+                    if len(value)>limit:raise ValueError('Response too large')
+                    return response.status,value
+            except urllib.error.HTTPError as error:
+                if error.code not in (429,500,502,503,504) or attempt+1==attempts:raise
+            except (OSError,urllib.error.URLError):
+                if attempt+1==attempts:raise
+            print('Worker request retry',flush=True)
+            time.sleep(2**(attempt+1))
 
     def fetch_input(self,prefix,which,lease):
         return self.request(prefix+'/'+which,lease=lease,limit=LIMIT)
@@ -59,6 +68,7 @@ class Client:
         if not isinstance(job_id, int) or job_id < 0 or not isinstance(lease, str) or len(lease)!=36:
             raise ValueError('Invalid claim')
         prefix = '/' + str(job_id)
+        print(f'Job {job_id}: lease received',flush=True)
         def report(stage, payload):
             return self.request(prefix+'/'+stage, lease=lease, data=json.dumps(payload).encode(),
                                 method='POST',content_type='application/json')
@@ -77,6 +87,7 @@ class Client:
                         report('failed', {'code':'missing_insert'})
                         return True
                     ad.write_bytes(ad_data)
+                print(f'Job {job_id}: inputs downloaded',flush=True)
                 report('progress', {'percent':25})
                 try:
                     validate(src, is_insert)
@@ -92,6 +103,7 @@ class Client:
                         report('failed', {'code':'invalid_insert'})
                         return True
                     report('progress', {'percent':50})
+                    print(f'Job {job_id}: FFmpeg started',flush=True)
                     try:
                         render(src, ad, out)
                     except RenderTimeoutError:
@@ -107,6 +119,7 @@ class Client:
                         report('failed', {'code':'output_size'})
                         return True
                     output = out.read_bytes()
+                print(f'Job {job_id}: encoded',flush=True)
                 report('progress', {'percent':80})
                 report('progress', {'percent':95})
                 self.request(prefix+'/ready', lease=lease, data=output, method='POST',
@@ -118,7 +131,18 @@ class Client:
                 # The owner cancelled the job or the lease expired. Never submit stale output.
                 print(f'Job {job_id}: lease closed', flush=True)
                 return True
-            raise
+            if error.code not in (429,500,502,503,504):raise
+            try:report('retry',{'code':'network'})
+            except Exception:print(f'Job {job_id}: retry acknowledgement pending',flush=True)
+            return True
+        except (OSError,urllib.error.URLError):
+            try:report('retry',{'code':'network'})
+            except Exception:print(f'Job {job_id}: retry acknowledgement pending',flush=True)
+            return True
+        except ValueError:
+            try:report('failed',{'code':'download'})
+            except Exception:print(f'Job {job_id}: failure acknowledgement pending',flush=True)
+            return True
 
 
 def main():

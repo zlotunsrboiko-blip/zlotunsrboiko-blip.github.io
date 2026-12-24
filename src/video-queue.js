@@ -102,6 +102,7 @@ export class VideoQueue {
     this.sql('CREATE INDEX IF NOT EXISTS queue_status ON clips(status,createdAt)');
     this.sql('CREATE TABLE IF NOT EXISTS inserts (owner TEXT PRIMARY KEY, message INTEGER, file TEXT)');
     this.sql('CREATE TABLE IF NOT EXISTS leases (id INTEGER PRIMARY KEY, nonce TEXT, expires INTEGER, attempts INTEGER, previewKey TEXT)');
+    this.sql('CREATE TABLE IF NOT EXISTS render_stages (id INTEGER PRIMARY KEY, stage TEXT NOT NULL, updatedAt INTEGER NOT NULL)');
     if (pullMode(env) && env.VIDEO_PREVIEW_STORAGE === 'sqlite') this.sqlitePreviews=new SQLitePreviewBucket(this.sql);
   }
 
@@ -430,6 +431,28 @@ export class VideoQueue {
     }
   }
 
+  recordStage(id,stage) {
+    this.sql('INSERT OR REPLACE INTO render_stages VALUES(?,?,?)',id,stage,Date.now());
+  }
+
+  async diagnostics() {
+    const ids=this.ownerIds();
+    if(!ids.length)return Response.json({counts:{},active:[],readyVideos:[]});
+    const marks=ids.map(()=>'?').join(',');
+    const counts=Object.fromEntries([...this.sql('SELECT status,COUNT(*) AS n FROM clips WHERE owner IN ('+marks+') GROUP BY status',...ids)].map(row=>[row.status,row.n]));
+    const active=[...this.sql(`SELECT c.id,c.isInsert,c.progress,l.attempts,l.expires,s.stage,s.updatedAt
+      FROM clips c LEFT JOIN leases l ON l.id=c.id LEFT JOIN render_stages s ON s.id=c.id
+      WHERE c.owner IN (${marks}) AND c.status='processing' ORDER BY c.createdAt LIMIT 10`,...ids)];
+    const readyVideos=[];
+    const done=[...this.sql(`SELECT c.id,l.previewKey FROM clips c LEFT JOIN leases l ON l.id=c.id
+      WHERE c.owner IN (${marks}) AND c.status='ready' AND c.isInsert=0 ORDER BY c.createdAt DESC LIMIT 5`,...ids)];
+    for(const job of done){
+      const meta=await this.previewBucket.head(job.previewKey||this.key(job.id));
+      readyVideos.push({id:job.id,bytes:meta?.size||0,stored:!!meta?.size});
+    }
+    return Response.json({counts,active,readyVideos,checkedAt:Date.now()},{headers:{'Cache-Control':'no-store'}});
+  }
+
   async claim() {
     const now = Date.now();
     // Only one job at a time, including the advertising insert. Crash leases are retried.
@@ -448,6 +471,7 @@ export class VideoQueue {
       this.sql(`INSERT INTO leases (id,nonce,expires,attempts) VALUES(?,?,?,1)
         ON CONFLICT(id) DO UPDATE SET nonce=excluded.nonce,expires=excluded.expires,attempts=leases.attempts+1`,job.id,nonce,expires);
       this.sql("UPDATE clips SET status='processing',progress=MAX(progress,10) WHERE id=?",job.id);
+      this.recordStage(job.id,'claimed');
       await this.notify(job.owner,'#'+job.id+' '+job.name+': обработка началась · '+Math.max(job.progress,10)+'%.'+this.summary(job));
       return Response.json({id:job.id,lease:nonce,insert:!!job.isInsert});
     }
@@ -464,7 +488,8 @@ export class VideoQueue {
   async renderer(req,path) {
     const empty = status => new Response(null,{status});
     if (path==='/claim' && req.method==='POST') return this.claim();
-    const match=/^\/(\d{1,16})\/(source|ad|source-id|ad-id|ready|failed|progress)$/.exec(path);
+    if(path==='/diagnostics'&&req.method==='GET')return this.diagnostics();
+    const match=/^\/(\d{1,16})\/(source|ad|source-id|ad-id|ready|failed|progress|retry)$/.exec(path);
     if (!match) return empty(404);
     const [,id,action]=match, nonce=req.headers.get('X-Render-Lease');
     const job=this.leased(id,nonce);
@@ -475,7 +500,7 @@ export class VideoQueue {
       if(onlyId!==telegramPollMode(this.env))return empty(404);
       const file=action.startsWith('source') ? job.file : !job.isInsert && [...this.sql('SELECT file FROM inserts WHERE owner=? AND message<?',job.owner,job.message)][0]?.file;
       if (!file) return empty(404);
-      if(onlyId)return Response.json({fileId:file},{headers:{'Cache-Control':'no-store'}});
+      if(onlyId){this.recordStage(id,action==='source-id'?'source_id_issued':'insert_id_issued');return Response.json({fileId:file},{headers:{'Cache-Control':'no-store'}});}
       let clip;
       try { clip=await this.download(file); }
       catch { return empty(502); }
@@ -483,18 +508,30 @@ export class VideoQueue {
       return new Response(clip,{headers:{'Content-Type':'application/octet-stream','Content-Length':String(clip.size)}});
     }
     if (req.method!=='POST') return empty(405);
-    if (action==='progress' || action==='failed') {
+    if (action==='progress' || action==='failed' || action==='retry') {
       // Only fixed stage values/error codes. Never expose diagnostic payloads or credentials.
       if (Number(req.headers.get('Content-Length')||0)>512) return empty(413);
       let value={};try {const body=await req.text();if(body.length>512)return empty(413);if(body)value=JSON.parse(body);}catch{return empty(400);}
       if (!this.leased(id,nonce)) return empty(409);
+      if(action==='retry'){
+        const current=[...this.sql('SELECT attempts FROM leases WHERE id=? AND nonce=?',id,nonce)][0];
+        if(!current)return empty(409);
+        if(current.attempts>=3){this.recordStage(id,'retry_limit');await this.updateJob(job,'failed','retries');return empty(204);}
+        this.sql("UPDATE clips SET status='queued',progress=0 WHERE id=? AND status='processing'",id);
+        this.sql('UPDATE leases SET expires=0 WHERE id=? AND nonce=?',id,nonce);
+        this.recordStage(id,'retry_wait');
+        await this.notify(job.owner,'Повтор обработки #'+id+': соединение прервалось, следующая попытка '+(current.attempts+1)+'/3.');
+        return empty(204);
+      }
       if (action==='failed') {
+        this.recordStage(id,'failed');
         await this.updateJob(job,'failed',Object.hasOwn(ERROR_TEXT,value?.code)?value.code:'render');
         return empty(204);
       }
       if (![25,50,80,95].includes(value?.percent)) return empty(422);
       if (value.percent>job.progress) {
         this.sql("UPDATE clips SET progress=? WHERE id=? AND status='processing'",value.percent,id);
+        this.recordStage(id,({25:'inputs_downloaded',50:'validated',80:'encoded',95:'uploading'})[value.percent]);
         await this.notify(job.owner,'#'+id+' '+job.name+': '+value.percent+'% (этапы обработки).'+this.summary(job));
       }
       return empty(204);
@@ -516,6 +553,7 @@ export class VideoQueue {
       }
       this.sql('UPDATE leases SET previewKey=? WHERE id=? AND nonce=?',key,id,nonce);
     }
+    this.recordStage(id,'ready');
     await this.updateJob(job,'ready');
     return empty(204);
   }
