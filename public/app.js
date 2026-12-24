@@ -14,9 +14,9 @@ function money(value) { if(!value || value.value==null)return 'Сумма не �
 function badge(status) { return el('span',`badge ${status==='DELIVERED'?'green':status==='CANCELLED'?'red':status==='FINISHED'?'gray':''}`,labels[status]||status||'Нет статуса'); }
 async function api(path, options={}) {
   const epoch=state.epoch,c=state.credentials||{};
-  const {blob=false,...fetchOptions}=options;
+  const {blob=false,raw=false,...fetchOptions}=options;
   let response;
-  try { response=await fetch(window.serviceUrl(path),{...fetchOptions,cache:'no-store',headers:{'Content-Type':'application/json','X-App-Request':'digital-goods',...(c.token?{Authorization:`Bearer ${c.token}`}:{'X-Market-Key':c.key||'','X-App-Password':encodeURIComponent(c.password||'')}),'X-Business-Id':c.business||'','X-Campaign-Id':c.campaign||''}}); }
+  try { response=await fetch(window.serviceUrl(path),{...fetchOptions,cache:'no-store',headers:{'Content-Type':raw?'application/octet-stream':'application/json','X-App-Request':'digital-goods',...(c.token?{Authorization:`Bearer ${c.token}`}:{'X-Market-Key':c.key||'','X-App-Password':encodeURIComponent(c.password||'')}),'X-Business-Id':c.business||'','X-Campaign-Id':c.campaign||''}}); }
   catch { const e=new Error(options.method==='POST'?'Связь прервалась. Проверьте результат в Маркете перед повторной отправкой.':'Сервер недоступен. Проверьте соединение.');e.uncertain=options.method==='POST';throw e; }
   if(epoch!==state.epoch)throw new Error('Вход завершён.');
   if(blob && response.ok){if(!/^video\/mp4(?:;|$)/i.test(response.headers.get('Content-Type')||''))throw new Error('Сервер не вернул MP4.');const media=await response.blob();if(epoch!==state.epoch)throw new Error('Вход завершён.');return media;}
@@ -166,8 +166,8 @@ if(marketingToggle) marketingToggle.addEventListener('click',async()=>{
   switchTab('marketing');
   if(!marketingLoad)marketingLoad=new Promise((resolve,reject)=>{
     const base=location.hostname.endsWith('.github.io')?'./public/':'./';
-    const css=document.createElement('link');css.rel='stylesheet';css.href=base+'marketing.css?v=8';
-    const js=document.createElement('script');js.src=base+'marketing.js?v=8';js.async=true;
+    const css=document.createElement('link');css.rel='stylesheet';css.href=base+'marketing.css?v=9';
+    const js=document.createElement('script');js.src=base+'marketing.js?v=9';js.async=true;
     js.onload=resolve;js.onerror=()=>{js.remove();css.remove();reject(new Error('Не удалось загрузить рекламу.'));};
     document.head.append(css,js);
   }).catch(e=>{marketingLoad=null;throw e;});

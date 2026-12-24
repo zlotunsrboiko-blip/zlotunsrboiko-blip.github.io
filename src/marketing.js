@@ -40,6 +40,39 @@ export async function marketingPreview(env,id,range) {
   return service.fetch('https://video/preview/'+id,{headers:range ? {Range:range} : {}});
 }
 
+export const DIRECT_CHUNK=512*1024;
+async function readDirectChunk(req){
+  if(Number(req.headers.get('Content-Length')||0)>DIRECT_CHUNK||!req.body)return null;
+  const reader=req.body.getReader(),pieces=[];let total=0;
+  try{
+    while(true){const {value,done}=await reader.read();if(done)break;total+=value.byteLength;
+      if(total>DIRECT_CHUNK){await reader.cancel();return null;}pieces.push(value);}
+  }finally{reader.releaseLock();}
+  if(!total)return null;
+  const data=new Uint8Array(total);let offset=0;
+  for(const piece of pieces){data.set(piece,offset);offset+=piece.byteLength;}
+  return data;
+}
+export async function marketingDirectUpload(req,env,readJson){
+  const unavailable=()=>Response.json({error:'Прямая загрузка недоступна на текущей конфигурации.'},{status:503});
+  const service=queue(env);
+  if(!service||!pullMode(env)||!telegramPollMode(env)||env.VIDEO_PREVIEW_STORAGE!=='sqlite')return unavailable();
+  const path=new URL(req.url).pathname.slice('/api/marketing/upload'.length);
+  if(path==='/quota'&&req.method==='GET')return service.fetch('https://video/upload/quota');
+  if(path==='/start'&&req.method==='POST')return service.fetch('https://video/upload/start',{method:'POST',body:JSON.stringify(await readJson(req))});
+  const uuid='[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
+  if(new RegExp('^/'+uuid+'/(finish|abort)$').test(path)&&req.method==='POST')
+    return service.fetch('https://video/upload'+path,{method:'POST'});
+  if(new RegExp('^/'+uuid+'/chunk/\\d{1,5}$').test(path)&&req.method==='POST'){
+    if(!req.headers.get('Content-Type')?.startsWith('application/octet-stream'))
+      return Response.json({error:'Ожидается бинарный фрагмент.'},{status:400});
+    const bytes=await readDirectChunk(req);
+    if(bytes===null)return Response.json({error:'Некорректный размер фрагмента.'},{status:413});
+    return service.fetch('https://video/upload'+path,{method:'POST',body:bytes});
+  }
+  return Response.json({error:'Маршрут загрузки не найден.'},{status:404});
+}
+
 export async function videoWebhook(req, env, equalSecret, readJson) {
   if (req.method !== 'POST') return new Response(null, {status:405});
   const service = queue(env);
@@ -122,7 +155,7 @@ export async function videoRenderer(req, env, equalSecret) {
   if (!service) return denied(503);
   const path = new URL(req.url).pathname.slice('/internal/video-renderer'.length);
   if (!((path === '/claim' && req.method === 'POST') || (path==='/diagnostics'&&req.method==='GET') ||
-    (/^\/\d{1,16}\/(source|ad|source-id|ad-id)$/.test(path) && req.method === 'GET') ||
+    (/^\/\d{1,16}\/(source|ad|source-id|ad-id|source-data|ad-data)$/.test(path) && req.method === 'GET') ||
     (/^\/\d{1,16}\/(ready|failed|progress|retry)$/.test(path) && req.method === 'POST'))) return denied(404);
   if (/\/(failed|progress|retry)$/.test(path) && Number(req.headers.get('Content-Length') || 0)>512) return denied(413);
   const headers = new Headers();

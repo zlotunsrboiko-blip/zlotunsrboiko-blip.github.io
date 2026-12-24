@@ -19,3 +19,5 @@ html:has(body.marketing-mode){background:#101113}.marketing-mode{min-height:100v
 .mk-row small,.mk-output #mk-player p{overflow-wrap:anywhere;word-break:normal;max-width:100%}
 .mk-row .mk-pill,.mk-row .mk-play{flex:0 0 auto;max-width:52%;white-space:normal;text-align:center}
 @media(max-width:800px){.mk-grid{grid-template-columns:minmax(0,1fr)}}
+
+.mk-card #mk-upload{margin-top:14px;padding-top:12px;border-top:1px solid #ffffff20;min-width:0}.mk-card #mk-upload h3{margin:0 0 8px;font-size:14px}.mk-card #mk-upload input,.mk-card #mk-upload select{display:block;width:100%;max-width:100%;margin:7px 0;padding:8px;color:inherit;background:#262728;border:1px solid #ffffff26;border-radius:8px;font:inherit}.mk-upload-actions{display:flex;gap:8px;flex-wrap:wrap}.mk-card #mk-upload[hidden]{display:none}

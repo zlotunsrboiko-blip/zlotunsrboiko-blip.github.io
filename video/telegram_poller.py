@@ -227,7 +227,9 @@ class PollingRenderer(Client):
         print('Requesting '+which+' reference',flush=True)
         status,value=self.request(prefix+'/'+which+'-id',lease=lease)
         if status!=200:return status,value
-        file_id=json.loads(value)['fileId']
+        return self.download_telegram(json.loads(value)['fileId'],which)
+
+    def download_telegram(self,file_id,which):
         print('Downloading '+which+' from Telegram',flush=True)
         for attempt in range(3):
             try:
@@ -240,6 +242,37 @@ class PollingRenderer(Client):
                 if attempt==2:raise
             print(which+' download retry',flush=True)
             time.sleep(2**(attempt+1))
+
+
+    def fetch_input_to_path(self,prefix,which,lease,path):
+        status,value=self.request(prefix+'/'+which+'-id',lease=lease)
+        if status!=200:return status,0
+        meta=json.loads(value)
+        if meta.get('kind')!='direct':
+            status,data=self.download_telegram(meta['fileId'],which)
+            if status==200 and data:path.write_bytes(data)
+            return status,len(data)
+        size=meta.get('size')
+        if not isinstance(size,int) or not 0<size<=700000000:raise ValueError('Invalid direct input size')
+        req=urllib.request.Request(self.base+prefix+'/'+which+'-data',headers={'Authorization':'Bearer '+self.secret,'X-Render-Lease':lease})
+        for attempt in range(2):
+            try:
+                deadline=time.monotonic()+360;count=0
+                with self.opener.open(req,timeout=60) as response,path.open('wb') as out:
+                    if response.status!=200:return response.status,0
+                    while True:
+                        if time.monotonic()>deadline:raise TimeoutError('Direct input timeout')
+                        chunk=response.read(512*1024)
+                        if not chunk:break
+                        count+=len(chunk)
+                        if count>size:raise ValueError('Direct input exceeded size')
+                        out.write(chunk)
+                if count!=size:raise OSError('Incomplete direct input')
+                return 200,count
+            except (OSError,urllib.error.URLError):
+                path.unlink(missing_ok=True)
+                if attempt:raise
+                time.sleep(2)
 
 
 def bootstrap(worker,renderer_secret,private_key,output,http=None):

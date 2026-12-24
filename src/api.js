@@ -1,4 +1,4 @@
-import {marketingStatus, marketingPreview, marketingPair} from './marketing.js';
+import {marketingStatus, marketingPreview, marketingPair, marketingDirectUpload} from './marketing.js';
 import {Inventory, StoreError} from './inventory.js';
 import {SupplierError,supplierAccount,supplierProducts} from './supplier.js';
 import {roboticAccount,roboticProducts} from './roboticvn.js';
@@ -98,6 +98,11 @@ export async function handleApi(req, env, fetcher = fetch) {
     if (route === '/api/marketing/pair' && req.method === 'POST') {
       if (!(env.APP_PASSWORD?.length >= 16)) throw new ApiError('Привязка недоступна.', 503);
       const response=await marketingPair(env);
+      return new Response(response.body,{status:response.status,headers:{...securityHeaders,'Content-Type':'application/json; charset=utf-8'}});
+    }
+    if(route.startsWith('/api/marketing/upload/')){
+      if(!(env.APP_PASSWORD?.length>=16))throw new ApiError('Прямая загрузка недоступна.',503);
+      const response=await marketingDirectUpload(req,env,body);
       return new Response(response.body,{status:response.status,headers:{...securityHeaders,'Content-Type':'application/json; charset=utf-8'}});
     }
     const preview = /^\/api\/marketing\/preview\/(\d{1,16})$/.exec(route);

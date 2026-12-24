@@ -1,5 +1,8 @@
-import {owners, pullMode, telegramPollMode} from './marketing.js';
+import {owners, pullMode, telegramPollMode, DIRECT_CHUNK} from './marketing.js';
 
+// Workers Free: 1 GB per SQLite DO. Leave 300 MB for previews (up to 100 MB), DB overhead and metadata.
+const DIRECT_QUOTA=700_000_000;
+const UPLOAD_TTL=24*60*60*1000;
 const ERROR_TEXT = Object.freeze({
   unknown_size:'Telegram не указал размер файла. Отправьте видео как MP4 или MOV.',
   source_size:'Облачный Telegram Bot API (getFile) позволяет скачать не более 20 МБ (20 971 520 байт). Сожмите файл или разделите его; это ограничение Telegram, а не длительности видео.',
@@ -106,6 +109,8 @@ export class VideoQueue {
     this.sql('CREATE TABLE IF NOT EXISTS inserts (owner TEXT PRIMARY KEY, message INTEGER, file TEXT)');
     this.sql('CREATE TABLE IF NOT EXISTS leases (id INTEGER PRIMARY KEY, nonce TEXT, expires INTEGER, attempts INTEGER, previewKey TEXT)');
     this.sql('CREATE TABLE IF NOT EXISTS render_stages (id INTEGER PRIMARY KEY, stage TEXT NOT NULL, updatedAt INTEGER NOT NULL)');
+    this.sql('CREATE TABLE IF NOT EXISTS direct_uploads (uploadId TEXT PRIMARY KEY, owner TEXT NOT NULL, size INTEGER NOT NULL, received INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, touchedAt INTEGER NOT NULL, jobId INTEGER NOT NULL UNIQUE)');
+    this.sql('CREATE TABLE IF NOT EXISTS direct_chunks (uploadId TEXT NOT NULL, idx INTEGER NOT NULL, digest TEXT NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(uploadId,idx))');
     if (pullMode(env) && env.VIDEO_PREVIEW_STORAGE === 'sqlite') this.sqlitePreviews=new SQLitePreviewBucket(this.sql);
   }
 
@@ -309,6 +314,7 @@ export class VideoQueue {
         ? this.sql("UPDATE clips SET status='cancelled',file=NULL WHERE owner=? AND groupKey=? AND status IN ('queued','processing')",owner,last.groupKey)
         : this.sql("UPDATE clips SET status='cancelled',file=NULL WHERE owner=? AND id=? AND status IN ('queued','processing')",owner,last.id) : {rowsWritten:0};
     }
+    this.cleanupDirect();
     return this.reply(owner,affected.rowsWritten?'Отменено: '+affected.rowsWritten+'. Уже готовые ролики остались в «Рекламе».':'Нет незавершённых роликов для отмены.');
   }
 
@@ -331,6 +337,7 @@ export class VideoQueue {
     const progress=status==='ready'?100:j.progress||0;
     const result=this.sql("UPDATE clips SET status=?,progress=?,error=?,file=NULL WHERE id=? AND status IN ('queued','processing')",status,progress,code,j.id);
     if (!result.rowsWritten) return;
+    this.cleanupDirect();
     let message='#'+j.id+' '+j.name+': '+this.label({...j,status,progress});
     if (code) message+=' — '+errorText(code);
     if (status==='ready') message+=j.isInsert?' — вставка установлена.':' — в разделе «Реклама».';
@@ -339,8 +346,115 @@ export class VideoQueue {
     if(status==='failed'&&j.groupKey?.startsWith('g:'))await this.notify(j.owner,message);
   }
 
+  directAvailable() {return !!this.sqlitePreviews&&pullMode(this.env)&&telegramPollMode(this.env)&&this.ownerIds().length===1;}
+  directId(file) {return /^upload:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(file||'')?.[1]||null;}
+  releaseDirect(uploadId) {
+    this.sql('DELETE FROM direct_chunks WHERE uploadId=?',uploadId);
+    this.sql("UPDATE direct_uploads SET state='released',touchedAt=? WHERE uploadId=?",Date.now(),uploadId);
+  }
+  cleanupDirect() {
+    const now=Date.now();
+    const expired=[...this.sql("SELECT uploadId FROM direct_uploads WHERE state='open' AND touchedAt<?",now-UPLOAD_TTL)];
+    for(const row of expired)this.releaseDirect(row.uploadId);
+    const terminal=[...this.sql(`SELECT u.uploadId FROM direct_uploads u JOIN clips c ON c.id=u.jobId
+      WHERE u.state='queued' AND c.status IN ('ready','failed','cancelled')
+      AND NOT EXISTS(SELECT 1 FROM inserts i WHERE i.file='upload:'||u.uploadId)`)];
+    for(const row of terminal)this.releaseDirect(row.uploadId);
+    this.sql("DELETE FROM direct_uploads WHERE state='released' AND touchedAt<?",now-UPLOAD_TTL);
+  }
+  directQuota() {
+    const [row]=this.sql("SELECT COALESCE(SUM(size),0) AS reserved FROM direct_uploads WHERE state IN ('open','queued')");
+    return {available:Math.max(0,DIRECT_QUOTA-Number(row?.reserved||0)),capacity:DIRECT_QUOTA,chunkSize:DIRECT_CHUNK};
+  }
+  newDirectJobId() {
+    for(let i=0;i<100;i++){
+      const id=Date.now()*1000+crypto.getRandomValues(new Uint32Array(1))[0]%1000;
+      if(![...this.sql('SELECT 1 FROM clips WHERE id=? UNION SELECT 1 FROM direct_uploads WHERE jobId=?',id,id)].length)return id;
+    }
+    throw new Error('Queue identifier unavailable');
+  }
+  async directUpload(req,path) {
+    const failure=(status,error)=>Response.json({error},{status,headers:{'Cache-Control':'no-store'}});
+    if(!this.directAvailable())return failure(503,'Сначала подключите единственного владельца Telegram.');
+    const owner=this.ownerIds()[0],now=Date.now();
+    if(path==='/quota'&&req.method==='GET'){this.cleanupDirect();return Response.json(this.directQuota());}
+    if(req.method!=='POST')return failure(405,'Неверный метод.');
+    if(path==='/start'){
+      this.cleanupDirect();
+      const input=await req.json(),size=input?.size,kind=input?.kind,name=String(input?.name||'').replace(/[\x00-\x1f\x7f]/g,' ').slice(0,100);
+      if(!Number.isSafeInteger(size)||size<=0||!['source','insert'].includes(kind)||!/\.(mp4|mov)$/i.test(name))
+        return failure(400,'Выберите MP4/MOV и тип загрузки.');
+      const quota=this.directQuota();
+      if(size>quota.available)return failure(413,'Недостаточно места в бесплатном внутреннем хранилище. Свободно '+quota.available+' байт.');
+      const uploadId=crypto.randomUUID(),jobId=this.newDirectJobId();
+      this.sql("INSERT INTO direct_uploads VALUES(?,?,?,0,?,?,'open',?,?)",uploadId,owner,size,kind,name,now,jobId);
+      return Response.json({uploadId,chunkSize:DIRECT_CHUNK,received:0});
+    }
+    const match=/^\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/(finish|abort|chunk\/(\d{1,5}))$/.exec(path);
+    if(!match)return failure(404,'Загрузка не найдена.');
+    const [,uploadId,action,index]=match;
+    const upload=[...this.sql('SELECT * FROM direct_uploads WHERE uploadId=? AND owner=?',uploadId,owner)][0];
+    if(!upload)return failure(404,'Загрузка не найдена.');
+    if(action==='abort'){
+      if(upload.state==='open'){this.releaseDirect(uploadId);return Response.json({aborted:true});}
+      return failure(409,'Файл уже передан в очередь. Отмените задачу через Telegram.');
+    }
+    if(action==='finish'){
+      if(upload.state!=='open'){
+        const [job]=this.sql('SELECT id FROM clips WHERE id=? AND owner=?',upload.jobId,owner);
+        return job?Response.json({jobId:job.id,accepted:true}):failure(409,'Загрузка закрыта.');
+      }
+      if(upload.received!==upload.size)return failure(409,'Файл загружен не полностью.');
+      const insert=upload.kind==='insert';
+      this.sql(`INSERT OR IGNORE INTO clips (id,owner,message,name,createdAt,file,isInsert,status,groupKey,progress,error)
+        VALUES(?,?,?,?,?,?,?,'queued',?,0,NULL)`,upload.jobId,owner,upload.jobId,insert?'Вставка · '+upload.name:upload.name,
+        new Date().toISOString(),'upload:'+uploadId,Number(insert),'s:'+upload.jobId);
+      this.sql("UPDATE direct_uploads SET state='queued',touchedAt=? WHERE uploadId=?",now,uploadId);
+      await this.notify(owner,(insert?'Рекламная вставка':'Видео')+' принято из кабинета · 0%.',this.statusKey({id:upload.jobId,groupKey:'s:'+upload.jobId}));
+      return Response.json({jobId:upload.jobId,accepted:true});
+    }
+    if(upload.state!=='open')return failure(409,'Загрузка закрыта.');
+    const idx=Number(index),offset=idx*DIRECT_CHUNK,expected=Math.min(DIRECT_CHUNK,upload.size-offset);
+    if(expected<=0)return failure(409,'Фрагмент вне файла.');
+    const bytes=await req.arrayBuffer();
+    if(bytes.byteLength!==expected)return failure(422,'Размер фрагмента не совпадает.');
+    const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),v=>v.toString(16).padStart(2,'0')).join('');
+    // Re-read after hashing; another request may have aborted or supplied this index.
+    const current=[...this.sql('SELECT state,received FROM direct_uploads WHERE uploadId=? AND owner=?',uploadId,owner)][0];
+    if(current?.state!=='open')return failure(409,'Загрузка закрыта.');
+    const prior=[...this.sql('SELECT digest FROM direct_chunks WHERE uploadId=? AND idx=?',uploadId,idx)][0];
+    if(prior)return prior.digest===hash?Response.json({received:current.received}):failure(409,'Фрагмент уже записан с другим содержимым.');
+    if(offset!==current.received)return failure(409,'Отправьте предыдущий фрагмент.');
+    this.sql('INSERT INTO direct_chunks VALUES(?,?,?,?)',uploadId,idx,hash,bytes);
+    this.sql('UPDATE direct_uploads SET received=received+?,touchedAt=? WHERE uploadId=?',bytes.byteLength,now,uploadId);
+    return Response.json({received:current.received+bytes.byteLength});
+  }
+  replaceInsert(job) {
+    const direct=this.directId(job.file);
+    this.sql(`INSERT INTO inserts VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET message=excluded.message,file=excluded.file
+      WHERE excluded.message=0 OR excluded.message>inserts.message`,job.owner,direct?0:job.message,job.file);
+  }
+  directMeta(owner,file){
+    const id=this.directId(file);if(!id)return null;
+    return [...this.sql("SELECT uploadId,size FROM direct_uploads WHERE uploadId=? AND owner=? AND state='queued' AND received=size",id,owner)][0]||null;
+  }
+  directStream(meta,job,nonce) {
+    let index=0,read=0;const sql=this.sql,queue=this;
+    const body=new ReadableStream({pull(controller){
+      if(read===meta.size){controller.close();return;}
+      if(!queue.leased(job.id,nonce)){controller.error(new Error('Lease closed'));return;}
+      const row=[...sql('SELECT bytes FROM direct_chunks WHERE uploadId=? AND idx=?',meta.uploadId,index++)][0];
+      if(!row){controller.error(new Error('Input unavailable'));return;}
+      const bytes=new Uint8Array(row.bytes);read+=bytes.byteLength;
+      if(read>meta.size){controller.error(new Error('Input size mismatch'));return;}
+      controller.enqueue(bytes);
+    }});
+    return new Response(body,{headers:{'Content-Type':'application/octet-stream','Content-Length':String(meta.size),'Cache-Control':'no-store'}});
+  }
+
   async fetch(req) {
     const path = new URL(req.url).pathname;
+    if(path.startsWith('/upload/'))return this.directUpload(req,path.slice(7));
     if (path.startsWith('/renderer/')) return pullMode(this.env) ? this.renderer(req,path.slice(9)) : new Response(null,{status:404});
     if (path.startsWith('/poll/')) return this.poll(req,path.slice(5));
     if (req.method === 'GET') {
@@ -353,7 +467,7 @@ export class VideoQueue {
       const jobs = [...rows].map(({id,error,...job}) => job.status==='ready'
         ? {...job,previewUrl:'/api/marketing/preview/'+id} : {...job,...(error?{error:errorText(error)}:{})});
       const insertConfigured = [...this.sql(`SELECT 1 FROM inserts WHERE owner IN (${slots}) LIMIT 1`, ...ids)].length > 0;
-      return Response.json({connected:true,canPair:false,insertConfigured, jobs,...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
+      return Response.json({connected:true,canPair:false,insertConfigured, jobs,directUpload:this.directAvailable(),...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
     }
     if (req.method!=='POST') return new Response(null,{status:405});
     if (path==='/pair') return this.pair();
@@ -425,9 +539,7 @@ export class VideoQueue {
       if (!this.ownerIds().includes(job.owner)) {reason='owner';return;}
       if (job.isInsert) {
         await this.render(job.file);
-        this.sql(`INSERT INTO inserts VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE
-          SET message=excluded.message,file=excluded.file WHERE excluded.message>inserts.message`,
-          job.owner,job.message,job.file);
+        this.replaceInsert(job);
       } else {
         const [ad] = this.sql('SELECT file FROM inserts WHERE owner=? AND message<?',job.owner,job.message);
         if (!ad) {reason='missing_insert';return;}
@@ -502,18 +614,22 @@ export class VideoQueue {
     const empty = status => new Response(null,{status});
     if (path==='/claim' && req.method==='POST') return this.claim();
     if(path==='/diagnostics'&&req.method==='GET')return this.diagnostics();
-    const match=/^\/(\d{1,16})\/(source|ad|source-id|ad-id|ready|failed|progress|retry)$/.exec(path);
+    const match=/^\/(\d{1,16})\/(source|ad|source-id|ad-id|source-data|ad-data|ready|failed|progress|retry)$/.exec(path);
     if (!match) return empty(404);
     const [,id,action]=match, nonce=req.headers.get('X-Render-Lease');
     const job=this.leased(id,nonce);
     if (!job) return empty(409);
-    if (['source','ad','source-id','ad-id'].includes(action)) {
+    if (['source','ad','source-id','ad-id','source-data','ad-data'].includes(action)) {
       if (req.method!=='GET') return empty(405);
-      const onlyId=action.endsWith('-id');
-      if(onlyId!==telegramPollMode(this.env))return empty(404);
+      const onlyId=action.endsWith('-id'),dataRoute=action.endsWith('-data');
+      if((onlyId||dataRoute)!==telegramPollMode(this.env))return empty(404);
       const file=action.startsWith('source') ? job.file : !job.isInsert && [...this.sql('SELECT file FROM inserts WHERE owner=? AND message<?',job.owner,job.message)][0]?.file;
       if (!file) return empty(404);
-      if(onlyId){this.recordStage(id,action==='source-id'?'source_id_issued':'insert_id_issued');return Response.json({fileId:file},{headers:{'Cache-Control':'no-store'}});}
+      const direct=this.directMeta(job.owner,file);
+      if(dataRoute)return direct?this.directStream(direct,job,nonce):empty(404);
+      if(onlyId){this.recordStage(id,action==='source-id'?'source_id_issued':'insert_id_issued');
+        if(this.directId(file)&&!direct)return empty(404);
+        return Response.json(direct?{kind:'direct',size:direct.size}:{fileId:file},{headers:{'Cache-Control':'no-store'}});}
       let clip;
       try { clip=await this.download(file); }
       catch { return empty(502); }
@@ -550,8 +666,7 @@ export class VideoQueue {
       return empty(204);
     }
     if (job.isInsert) {
-      this.sql(`INSERT INTO inserts VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE
-        SET message=excluded.message,file=excluded.file WHERE excluded.message>inserts.message`,job.owner,job.message,job.file);
+      this.replaceInsert(job);
     } else {
       const size=Number(req.headers.get('Content-Length'));
       if (!Number.isSafeInteger(size) || size<=0 || size>30_000_000 || req.headers.get('Content-Type')!=='video/mp4') return empty(422);

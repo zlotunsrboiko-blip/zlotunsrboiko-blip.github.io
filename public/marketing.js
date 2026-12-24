@@ -1,6 +1,6 @@
 'use strict';
 window.marketingWorkspace=(()=>{
-  let panel,request,generation=0,refreshTimer,mediaUrl,previewGeneration=0,pairGeneration=0;
+  let panel,request,generation=0,refreshTimer,mediaUrl,previewGeneration=0,pairGeneration=0,uploadController,uploadId;
   const h=(tag,cls,txt)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(txt!=null)n.textContent=txt;return n;};
   const statuses={queued:'В очереди',processing:'Рендеринг',ready:'Готово',failed:'Ошибка',cancelled:'Отменено',uncertain:'Проверить отправку'};
   const view=()=>panel&&!panel.hidden&&document.body.classList.contains('marketing-mode');
@@ -11,12 +11,14 @@ window.marketingWorkspace=(()=>{
         <div class="mk-grid">
           <section class="mk-card mk-queue"><div class="mk-card-title"><div><h2>Очередь роликов</h2></div><button class="mk-btn" id="mk-refresh" type="button" aria-label="Обновить очередь">↻</button></div><div id="mk-counts" class="mk-counts"><div><b>—</b><span>В очереди</span></div><div><b>—</b><span>В работе</span></div><div><b>—</b><span>Готово</span></div></div><div id="mk-jobs" class="mk-jobs" aria-live="polite"><p class="mk-muted">Загрузка задач…</p></div></section>
           <section class="mk-card mk-preview"><h2>Рекламная вставка</h2><div class="mk-stage" aria-label="Схема: затемнённый стоп-кадр и вставка в центре"><div class="mk-stage-back"></div><div class="mk-interlude"><span>ВСТАВКА</span><strong>YOUR<br>AD</strong><small>MP4 / MOV</small></div><div class="mk-stage-index">9:16</div></div><div class="mk-timeline" aria-label="Начало, вставка, продолжение"><span></span><i></i><span></span></div><div class="mk-meta"><span>Стоп-кадр · 50%</span><span>Затемнение + blur</span></div><p class="mk-muted" id="mk-insert">Файл вставки пока не подключён.</p></section>
-          <section class="mk-card mk-input"><h2>Telegram</h2><p class="mk-muted">Отправьте боту MP4 или MOV с разрешённым к использованию материалом. Длительность не ограничена заранее; облачный Telegram Bot API скачивает до 20 МБ на файл. Чтобы заменить рекламу, нажмите в боте «Заменить рекламу» или отправьте <code>/insert</code>, затем пришлите один файл. Подпись не нужна, можно поделиться из галереи.</p><div id="mk-bot-state" class="mk-pill">Ожидает подключения</div><div id="mk-pair" hidden><button type="button" class="mk-btn" id="mk-pair-btn">Подключить Telegram</button><p class="mk-muted" id="mk-pair-message"></p></div><p class="mk-muted">Команды: /status, /cancel, /cancel all.</p></section>
+          <section class="mk-card mk-input"><h2>Telegram</h2><p class="mk-muted">Отправьте боту MP4 или MOV с разрешённым к использованию материалом. Длительность не ограничена заранее; облачный Telegram Bot API скачивает до 20 МБ на файл. Чтобы заменить рекламу, нажмите в боте «Заменить рекламу» или отправьте <code>/insert</code>, затем пришлите один файл. Подпись не нужна, можно поделиться из галереи.</p><div id="mk-bot-state" class="mk-pill">Ожидает подключения</div><div id="mk-pair" hidden><button type="button" class="mk-btn" id="mk-pair-btn">Подключить Telegram</button><p class="mk-muted" id="mk-pair-message"></p></div><p class="mk-muted">Команды: /status, /cancel, /cancel all.</p><div id="mk-upload" hidden><h3>Загрузка с устройства</h3><p class="mk-muted">Для крупных файлов, которые Telegram Bot API не скачивает.</p><select id="mk-upload-kind" aria-label="Тип файла"><option value="source">Обычное видео</option><option value="insert">Рекламная вставка</option></select><input id="mk-upload-file" type="file" accept="video/mp4,video/quicktime,.mp4,.mov" aria-label="Видеофайл"><div class="mk-upload-actions"><button class="mk-btn" id="mk-upload-send" type="button">Загрузить</button><button class="mk-btn" id="mk-upload-cancel" type="button" disabled>Отмена</button></div><p class="mk-muted" id="mk-upload-progress" role="status"></p></div></section>
           <section class="mk-card mk-output"><h2>Готовое видео</h2><p class="mk-muted">Выберите готовый ролик в очереди. Видео загружается только по запросу. Публикация отключена.</p><div id="mk-player" aria-live="polite"></div></section>
         </div><p id="mk-error" class="mk-error" role="status"></p>
       </div>`;
     panel.querySelector('#mk-refresh').addEventListener('click',refresh);
     panel.querySelector('#mk-pair-btn').addEventListener('click',pair);
+    panel.querySelector('#mk-upload-send').addEventListener('click',upload);
+    panel.querySelector('#mk-upload-cancel').addEventListener('click',()=>uploadController?.abort());
   }
   function clearPreview(){previewGeneration++;if(mediaUrl){URL.revokeObjectURL(mediaUrl);mediaUrl=null;}panel?.querySelector('#mk-player')?.replaceChildren();}
   async function showPreview(job){
@@ -42,6 +44,36 @@ window.marketingWorkspace=(()=>{
       message.replaceChildren(h('span','','Код действует 10 минут. Отправьте команду своему боту: '),code,h('br'),copy,h('br'),link);
     }catch(e){if(seq===pairGeneration&&view())message.textContent=e.message;}finally{if(seq===pairGeneration)button.disabled=false;}
   }
+  async function upload(){
+    if(uploadController||!view())return;
+    const node=panel.querySelector('#mk-upload-file'),file=node.files[0],kind=panel.querySelector('#mk-upload-kind').value;
+    const progress=panel.querySelector('#mk-upload-progress'),send=panel.querySelector('#mk-upload-send'),cancel=panel.querySelector('#mk-upload-cancel');
+    if(!file){progress.textContent='Выберите MP4 или MOV.';return;}
+    uploadController=new AbortController();const signal=uploadController.signal;send.disabled=true;cancel.disabled=false;uploadId=null;
+    const base='/api/marketing/upload';
+    async function retry(path,options){
+      for(let attempt=0;;attempt++){
+        try{return await request(path,{...options,signal});}catch(e){if(signal.aborted||attempt>=2||(!e.uncertain&&e.status&&e.status<500))throw e;await new Promise(r=>setTimeout(r,500*(attempt+1)));}
+      }
+    }
+    try{
+      progress.textContent='Подготовка загрузки…';
+      const start=await request(base+'/start',{method:'POST',body:JSON.stringify({name:file.name,size:file.size,kind}),signal});uploadId=start.uploadId;
+      if(!/^[a-f0-9-]{36}$/.test(uploadId)||start.chunkSize!==512*1024)throw new Error('Сервер не подтвердил загрузку.');
+      for(let i=0,offset=0;offset<file.size;i++,offset+=start.chunkSize){
+        if(signal.aborted)throw new Error('Загрузка отменена');
+        const blob=file.slice(offset,offset+start.chunkSize);
+        const part=await retry(base+'/'+uploadId+'/chunk/'+i,{method:'POST',raw:true,body:blob});
+        if(part.received!==offset+blob.size)throw new Error('Сервер не подтвердил фрагмент.');
+        progress.textContent='Загрузка · '+Math.floor(100*part.received/file.size)+'%';
+      }
+      if(signal.aborted)throw new Error('Загрузка отменена');
+      await retry(base+'/'+uploadId+'/finish',{method:'POST'});uploadId=null;node.value='';progress.textContent='Файл принят в очередь.';refresh();
+    }catch(e){
+      if(uploadId){try{await request(base+'/'+uploadId+'/abort',{method:'POST'});}catch{}}
+      progress.textContent=signal.aborted?'Загрузка отменена; проверьте очередь, если она уже завершилась.':e.message;
+    }finally{uploadId=null;uploadController=null;send.disabled=false;cancel.disabled=true;}
+  }
   async function refresh(){
     if(!view())return;
     const seq=++generation,btn=panel.querySelector('#mk-refresh');btn.disabled=true;
@@ -50,6 +82,7 @@ window.marketingWorkspace=(()=>{
       panel.querySelector('#mk-connection').textContent=data.transport==='webhook'?(data.connected?'Telegram подключён':'Готов к привязке'):data.pollerReady===false?'Приёмщик не запущен':data.connected?'Бот подключён':'Ожидает настройки';
       panel.querySelector('#mk-bot-state').textContent=data.transport==='webhook'?(data.connected?(data.pollerReady===false?'Приём включён · рендерер ожидается':'Подключён через Telegram'):'Нужна привязка владельца'):data.pollerReady===false?'Ожидает облачный приёмщик':data.connected?'Подключён':data.canPair?'Нужна привязка владельца':'Ожидает настройки сервера';
       panel.querySelector('#mk-pair').hidden=!data.canPair;
+      panel.querySelector('#mk-upload').hidden=!(data.connected&&data.directUpload);
       if(data.connected){pairGeneration++;panel.querySelector('#mk-pair-message').replaceChildren();panel.querySelector('#mk-pair-btn').disabled=false;}
       panel.querySelector('#mk-insert').textContent=data.insertConfigured?'Файл вставки сохранён':'Файл вставки не задан.';
       const jobs=Array.isArray(data.jobs)?data.jobs:[];
