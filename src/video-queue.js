@@ -69,6 +69,7 @@ export class VideoQueue {
     this.sql('CREATE TABLE IF NOT EXISTS pairing (id INTEGER PRIMARY KEY, digest TEXT NOT NULL, expires INTEGER NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS paired_owner (id INTEGER PRIMARY KEY, owner TEXT NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS commands (id INTEGER PRIMARY KEY)');
+    this.sql('CREATE TABLE IF NOT EXISTS insert_mode (owner TEXT PRIMARY KEY, expires INTEGER NOT NULL)');
     this.sql('CREATE INDEX IF NOT EXISTS queue_status ON clips(status,createdAt)');
     this.sql('CREATE TABLE IF NOT EXISTS inserts (owner TEXT PRIMARY KEY, message INTEGER, file TEXT)');
     this.sql('CREATE TABLE IF NOT EXISTS leases (id INTEGER PRIMARY KEY, nonce TEXT, expires INTEGER, attempts INTEGER, previewKey TEXT)');
@@ -98,7 +99,20 @@ export class VideoQueue {
     return data.result;
   }
 
-  reply(owner,text) { return Response.json({method:'sendMessage',chat_id:owner,text}); }
+  reply(owner,text,showMenu=false) {
+    return Response.json({method:'sendMessage',chat_id:owner,text,...(showMenu?{
+      reply_markup:{keyboard:[[{text:'Заменить рекламу'}],[{text:'Статус'},{text:'Отмена'}]],resize_keyboard:true,
+        input_field_placeholder:'Пришлите видео или выберите действие'}
+    }:{})});
+  }
+
+  insertMode(owner) {
+    const row=[...this.sql('SELECT expires FROM insert_mode WHERE owner=?',owner)][0];
+    if(!row)return false;
+    if(row.expires>Date.now())return true;
+    this.sql('DELETE FROM insert_mode WHERE owner=?',owner);
+    return false;
+  }
 
   async notify(owner,text) {
     // Successful render is durable before notification. Telegram failures never destroy a result.
@@ -139,20 +153,30 @@ export class VideoQueue {
       if (this.ownerIds().length || !row || row.expires<Date.now() || row.digest!==hashed) return ignored();
       this.sql('INSERT INTO paired_owner VALUES(1,?)',owner);
       this.sql('DELETE FROM pairing WHERE id=1');
-      return this.reply(owner,'Бот подключён! Пришлите вставку с подписью /insert (0,5–10 c), затем одно видео или альбом. Вебхук не публикует ролики вне закрытого раздела «Реклама».');
+      return this.reply(owner,'Бот подключён! Нажмите «Заменить рекламу» или отправьте /insert, затем пришлите вставку одним файлом (0,5–10 с). После её проверки пришлите обычное видео или альбом. Ролики останутся в закрытом разделе «Реклама».',true);
     }
     if (!this.ownerIds().includes(owner)) return ignored();
     if (!this.sql('INSERT OR IGNORE INTO commands VALUES(?)',id).rowsWritten) return ignored();
     if (command==='/start' || command==='/help' || pairing)
-      return this.reply(owner,'Пришлите MP4/MOV до 20 МБ или альбом. /insert в подписи — рекламная вставка, /status — прогресс, /cancel — отмена последней пачки, /cancel all — отмена всех незавершённых, /cancel <ID> — конкретный ролик.');
+      return this.reply(owner,'Пришлите MP4/MOV до 20 МБ или альбом. «Заменить рекламу» или /insert — следующий файл станет рекламной вставкой. /status — прогресс, /cancel — отменить замену или последнюю пачку, /cancel all — отмена всех незавершённых, /cancel <ID> — конкретный ролик.',true);
+    if(command==='/insert'){
+      this.sql('INSERT OR REPLACE INTO insert_mode VALUES(?,?)',owner,Date.now()+30*60*1000);
+      return this.reply(owner,'Готов к принятию рекламной вставки (30 минут). Пришлите один MP4/MOV (0,5–10 с, до 20 МБ), подпись не нужна. Обычная пересылка из галереи подходит. /cancel — выйти из режима.',true);
+    }
     if (command==='/status') {
       const rows=[...this.sql('SELECT * FROM clips WHERE owner=? ORDER BY createdAt DESC,id DESC LIMIT 10',owner)];
-      if (!rows.length) return this.reply(owner,'Очередь пуста.');
-      return this.reply(owner,'Последние видео (ID):\n'+rows.map(j=>'#'+j.id+' '+j.name+': '+this.label(j)+(j.error?' — '+errorText(j.error):'')).join('\n'));
+      const armed=this.insertMode(owner)?'Ожидаю новую рекламную вставку без подписи.\n':'';
+      if (!rows.length) return this.reply(owner,armed+'Очередь пуста.');
+      return this.reply(owner,armed+'Последние видео (ID):\n'+rows.map(j=>'#'+j.id+' '+j.name+': '+this.label(j)+(j.error?' — '+errorText(j.error):'')).join('\n'));
     }
     const cancel=/^\/cancel(?: (all|\d{1,16}))?$/.exec(command);
     if (!cancel) return this.reply(owner,'Неизвестная команда. Введите /help.');
     let affected;
+    if (!cancel[1] && this.insertMode(owner)) {
+      this.sql('DELETE FROM insert_mode WHERE owner=?',owner);
+      return this.reply(owner,'Режим замены рекламы отменён. Следующее видео будет обычным роликом.',true);
+    }
+    if(cancel[1]==='all')this.sql('DELETE FROM insert_mode WHERE owner=?',owner);
     if (cancel[1]==='all') affected=this.sql("UPDATE clips SET status='cancelled',file=NULL WHERE owner=? AND status IN ('queued','processing')",owner);
     else if (cancel[1]) affected=this.sql("UPDATE clips SET status='cancelled',file=NULL WHERE owner=? AND id=? AND status IN ('queued','processing')",owner,cancel[1]);
     else {
@@ -208,17 +232,24 @@ export class VideoQueue {
     if (path==='/pair') return this.pair();
     if (path==='/command') return this.command(await req.json());
     if (path!=='/enqueue') return new Response(null,{status:404});
-    const {id,owner,message,name,file,insert,group,error} = await req.json();
-    if (!this.ownerIds().includes(owner)) return ignored();
-    const groupKey=group?'g:'+group:'s:'+id;
+    const {id,owner,message,name,file,insert:captionInsert,group,error} = await req.json();
+    if (!this.ownerIds().includes(owner) || [...this.sql('SELECT 1 FROM commands WHERE id=?',id)].length) return ignored();
+    const armed=this.insertMode(owner), insert=captionInsert||armed;
+    if (armed && group && !captionInsert) {
+      // An album is never silently split between advertisement and ordinary clips.
+      if(!this.sql('INSERT OR IGNORE INTO commands VALUES(?)',id).rowsWritten)return ignored();
+      return this.reply(owner,'Для рекламной вставки нужен один файл, не альбом. Пришлите одно видео или нажмите «Отмена».',true);
+    }
+    const groupKey=insert?'s:'+id:group?'g:'+group:'s:'+id;
     const result = this.sql(`INSERT OR IGNORE INTO clips (id,owner,message,name,createdAt,file,isInsert,status,groupKey,progress,error) VALUES(?,?,?,?,?,?,?,?,?,0,?)`,
       id,owner,message,insert ? 'Вставка · ' + name : name,new Date().toISOString(),file,Number(insert),error?'failed':'queued',groupKey,error);
     // Wake a pending job even if the previous webhook stopped just before setAlarm.
     if (!pullMode(this.env) && this.pending()) await this.ctx.storage.setAlarm(Date.now());
     if (!result.rowsWritten) return ignored();
+    if (armed && insert && !error) this.sql('DELETE FROM insert_mode WHERE owner=?',owner);
     const j={id,owner,name,groupKey};
-    return this.reply(owner,(error?'#'+id+' '+name+': ошибка — '+errorText(error)
-      : insert?'Вставка принята · 0%.':group?'#'+id+' '+name+': принято в пачку.'
+    return this.reply(owner,(error?'#'+id+' '+name+': ошибка — '+errorText(error)+(armed?' Режим замены включён: пришлите один файл повторно.':'')
+      : insert?'Вставка принята · 0%. После успешной проверки она заменит рекламу. Следующее видео — обычный ролик.':group?'#'+id+' '+name+': принято в пачку.'
       :'#'+id+' '+name+': видео принято · 0%. Скоро будет готово. Статус и результат — в разделе «Реклама».')+this.summary(j));
   }
 

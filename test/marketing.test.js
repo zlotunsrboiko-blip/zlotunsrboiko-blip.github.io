@@ -284,3 +284,30 @@ test('pairing exposes only safe stage diagnostics, rejects wrong bot and invalid
     assert.equal(JSON.stringify(webhook).includes(env.VIDEO_BOT_TOKEN),false);
   } finally {globalThis.fetch=old;}
 });
+
+test('insert menu arms one next file without caption, retries invalid files, rejects albums, and supports cancellation',async t=>{
+  const {env,queue,read,run}=fixture(t);
+  const reply=await (await hook(env,1,{text:'Заменить рекламу'})).json();
+  assert.match(reply.text,/подпись не нужна/);assert.equal(reply.reply_markup.keyboard[0][0].text,'Заменить рекламу');
+  await hook(env,2,{media_group_id:'12345'});
+  assert.equal((await read()).jobs.length,0);
+  await hook(env,3,{document:{file_id:'too_big',file_size:21_000_000,file_name:'big.mov'}});
+  assert.equal((await read()).jobs[0].status,'failed');
+  assert.equal(queue.insertMode('7'),true);
+  const ad=await (await hook(env,5)).json();assert.match(ad.text,/Вставка принята/);
+  assert.equal(queue.insertMode('7'),false);
+  await run();
+  assert.equal((await read()).insertConfigured,true);
+  const normal=await (await hook(env,6)).json();assert.match(normal.text,/видео принято/);
+  await run();
+  assert.equal((await read()).jobs.find(j=>j.name==='6.mov').status,'ready');
+  await hook(env,7,{text:'/insert'});
+  assert.match((await (await hook(env,8,{text:'Отмена'})).json()).text,/Режим замены рекламы отменён/);
+  assert.equal(queue.insertMode('7'),false);
+  const replay=await hook(env,7,{text:'/insert'});assert.equal(replay.status,204);
+  assert.equal(queue.insertMode('7'),false);
+  await hook(env,9,{text:'/insert'});queue.sql('UPDATE insert_mode SET expires=0 WHERE owner=?','7');
+  assert.equal(queue.insertMode('7'),false);
+  await hook(env,10,{caption:'/insert'});
+  assert.equal([...queue.sql('SELECT isInsert FROM clips WHERE id=?',10)][0].isInsert,1);
+});

@@ -46,7 +46,9 @@ export async function videoWebhook(req, env, equalSecret, readJson) {
   if (!Number.isSafeInteger(owner) || owner <= 0 || msg.from.is_bot || msg.chat?.type !== 'private' ||
       msg.chat.id !== owner || !Number.isSafeInteger(update.update_id) || update.update_id < 0 ||
       !Number.isSafeInteger(msg.message_id) || msg.message_id <= 0) return ignored;
-  const command = String(msg.text || '').trim().slice(0,128);
+  const text=String(msg.text || '').trim().slice(0,128);
+  const buttons={'Заменить рекламу':'/insert','Статус':'/status','Отмена':'/cancel'};
+  const command=Object.hasOwn(buttons,text)?buttons[text]:text;
   if (command.startsWith('/')) return service.fetch('https://video/command',{method:'POST',body:JSON.stringify({
     id:update.update_id,owner:String(owner),command
   })});
