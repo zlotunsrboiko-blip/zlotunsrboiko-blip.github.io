@@ -166,8 +166,8 @@ if(marketingToggle) marketingToggle.addEventListener('click',async()=>{
   switchTab('marketing');
   if(!marketingLoad)marketingLoad=new Promise((resolve,reject)=>{
     const base=location.hostname.endsWith('.github.io')?'./public/':'./';
-    const css=document.createElement('link');css.rel='stylesheet';css.href=base+'marketing.css?v=2';
-    const js=document.createElement('script');js.src=base+'marketing.js?v=7';js.async=true;
+    const css=document.createElement('link');css.rel='stylesheet';css.href=base+'marketing.css?v=8';
+    const js=document.createElement('script');js.src=base+'marketing.js?v=8';js.async=true;
     js.onload=resolve;js.onerror=()=>{js.remove();css.remove();reject(new Error('Не удалось загрузить рекламу.'));};
     document.head.append(css,js);
   }).catch(e=>{marketingLoad=null;throw e;});

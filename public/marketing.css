@@ -5,3 +5,17 @@
 .mk-play{border:1px solid #d6b78855;background:#d6b78813;color:#efd2a4;padding:9px 13px;border-radius:12px;cursor:pointer;white-space:nowrap}.mk-play:hover{background:#d6b78828}.mk-video{display:block;width:100%;max-height:480px;background:#111;border-radius:12px;margin:12px 0;object-fit:contain}
 
 html:has(body.marketing-mode){background:#101113}.marketing-mode{min-height:100vh}.marketing-mode .brand,.marketing-mode .brand small{color:#efe9dd}.marketing-mode .topbar .button:hover:not(:disabled){background:#44392c}.marketing-mode .toast{background:#242222;color:#f1e7d5;border-color:#55483a}
+
+/* Long Telegram filenames must shrink inside the grid, never create a white horizontal bar. */
+.marketing-mode{color-scheme:dark}
+.mk-grid{grid-template-columns:minmax(0,1.55fr) minmax(0,1fr)}
+.mk-card,.mk-jobs,.mk-row,.mk-output #mk-player{min-width:0;max-width:100%}
+.mk-jobs{overflow-x:hidden;overflow-y:auto;scrollbar-color:#77664c #1b1b1c;scrollbar-width:thin}
+.mk-jobs::-webkit-scrollbar{width:8px;height:8px}
+.mk-jobs::-webkit-scrollbar-track{background:#1b1b1c}
+.mk-jobs::-webkit-scrollbar-thumb{background:#77664c;border-radius:10px}
+.mk-row>div:first-child{min-width:0;flex:1 1 0}
+.mk-row strong{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mk-row small,.mk-output #mk-player p{overflow-wrap:anywhere;word-break:normal;max-width:100%}
+.mk-row .mk-pill,.mk-row .mk-play{flex:0 0 auto;max-width:52%;white-space:normal;text-align:center}
+@media(max-width:800px){.mk-grid{grid-template-columns:minmax(0,1fr)}}
