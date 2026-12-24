@@ -97,6 +97,7 @@ export class VideoQueue {
     this.sql('CREATE TABLE IF NOT EXISTS paired_owner (id INTEGER PRIMARY KEY, owner TEXT NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS commands (id INTEGER PRIMARY KEY)');
     this.sql('CREATE TABLE IF NOT EXISTS insert_mode (owner TEXT PRIMARY KEY, expires INTEGER NOT NULL)');
+    this.sql('CREATE TABLE IF NOT EXISTS renderer_state (id INTEGER PRIMARY KEY,lastSeen INTEGER NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS poller_state (id INTEGER PRIMARY KEY, lastSeen INTEGER NOT NULL, bootstrapped INTEGER NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS bootstrap_generations (generation TEXT PRIMARY KEY, completed INTEGER NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS bootstrap_proofs (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL)');
@@ -382,8 +383,9 @@ export class VideoQueue {
     if(path==='/start'){
       this.cleanupDirect();
       const input=await req.json(),size=input?.size,kind=input?.kind,name=String(input?.name||'').replace(/[\x00-\x1f\x7f]/g,' ').slice(0,100);
-      if(!Number.isSafeInteger(size)||size<=0||!['source','insert'].includes(kind)||!/\.(mp4|mov)$/i.test(name))
+      if(!Number.isSafeInteger(size)||size<=0||!['source','insert','ready'].includes(kind)||!/\.(mp4|mov)$/i.test(name))
         return failure(400,'Выберите MP4/MOV и тип загрузки.');
+      if(kind==='ready'&&(!/\.mp4$/i.test(name)||size>30_000_000))return failure(400,'Готовое видео должно быть в MP4 до 30 МБ.');
       const quota=this.directQuota();
       if(size>quota.available)return failure(413,'Недостаточно места в бесплатном внутреннем хранилище. Свободно '+quota.available+' байт.');
       const uploadId=crypto.randomUUID(),jobId=this.newDirectJobId();
@@ -405,6 +407,26 @@ export class VideoQueue {
         return job?Response.json({jobId:job.id,accepted:true}):failure(409,'Загрузка закрыта.');
       }
       if(upload.received!==upload.size)return failure(409,'Файл загружен не полностью.');
+      if(upload.kind==='ready'){
+        const first=[...this.sql('SELECT bytes FROM direct_chunks WHERE uploadId=? AND idx=0',uploadId)][0];
+        const header=first?new Uint8Array(first.bytes):new Uint8Array();
+        if(header.length<12||String.fromCharCode(...header.subarray(4,8))!=='ftyp')return failure(400,'Файл не является MP4.');
+        const total=[...this.sql('SELECT COALESCE(SUM(size),0) AS size FROM preview_objects')][0].size;
+        if(total+upload.size>100_000_000)return failure(413,'Место для готовых видео заполнено. Удалите ненужные ролики.');
+        const key=this.key(upload.jobId);
+        const save=()=>{
+          this.sql('INSERT INTO preview_objects VALUES(?,?,0)',key,upload.size);
+          this.sql('INSERT INTO preview_chunks SELECT ?,idx*2,substr(bytes,1,262144) FROM direct_chunks WHERE uploadId=?',key,uploadId);
+          this.sql('INSERT INTO preview_chunks SELECT ?,idx*2+1,substr(bytes,262145) FROM direct_chunks WHERE uploadId=? AND length(bytes)>262144',key,uploadId);
+          this.sql('UPDATE preview_objects SET ready=1 WHERE key=?',key);
+          this.sql(`INSERT INTO clips (id,owner,message,name,createdAt,file,isInsert,status,groupKey,progress,error)
+            VALUES(?,?,?,?,?,NULL,0,'ready',?,100,NULL)`,upload.jobId,owner,upload.jobId,upload.name,new Date().toISOString(),'s:'+upload.jobId);
+          this.releaseDirect(uploadId);
+        };
+        if(this.ctx.storage.transactionSync)this.ctx.storage.transactionSync(save);
+        else {try {save();}catch(e){this.sql('DELETE FROM preview_chunks WHERE key=?',key);this.sql('DELETE FROM preview_objects WHERE key=?',key);this.sql('DELETE FROM clips WHERE id=?',upload.jobId);throw e;}}
+        return Response.json({jobId:upload.jobId,accepted:true});
+      }
       const insert=upload.kind==='insert';
       this.sql(`INSERT OR IGNORE INTO clips (id,owner,message,name,createdAt,file,isInsert,status,groupKey,progress,error)
         VALUES(?,?,?,?,?,?,?,'queued',?,0,NULL)`,upload.jobId,owner,upload.jobId,insert?'Вставка · '+upload.name:upload.name,
@@ -489,7 +511,7 @@ export class VideoQueue {
       const insert=[...this.sql(`SELECT COALESCE(u.name,c.name,'Рекламная вставка') AS name,u.size AS size FROM inserts i LEFT JOIN direct_uploads u ON i.file='upload:'||u.uploadId AND u.owner=i.owner LEFT JOIN clips c ON c.owner=i.owner AND c.message=i.message AND c.isInsert=1 WHERE i.owner IN (${slots}) LIMIT 1`,...ids)][0];
       const insertConfigured=!!insert;
       const directUpload=this.directAvailable();if(directUpload)this.cleanupDirect();
-      return Response.json({connected:true,canPair:false,insertConfigured,insert:insert||null,jobs,directUpload,...(directUpload?{quota:this.directQuota()}:{}),...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
+      return Response.json({connected:true,canPair:false,rendererOnline:Date.now()-Number([...this.sql('SELECT lastSeen FROM renderer_state WHERE id=1')][0]?.lastSeen||0)<60000,insertConfigured,insert:insert||null,jobs,directUpload,...(directUpload?{quota:this.directQuota()}:{}),...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
     }
     if (req.method!=='POST') return new Response(null,{status:405});
     if (path==='/pair') return this.pair();
@@ -602,6 +624,8 @@ export class VideoQueue {
 
   async claim() {
     const now = Date.now();
+    const last=[...this.sql('SELECT lastSeen FROM renderer_state WHERE id=1')][0]?.lastSeen||0;
+    if(now-last>20000)this.sql('INSERT INTO renderer_state VALUES(1,?) ON CONFLICT(id) DO UPDATE SET lastSeen=excluded.lastSeen',now);
     // Only one job at a time, including the advertising insert. Crash leases are retried.
     if ([...this.sql("SELECT 1 FROM leases l JOIN clips c ON c.id=l.id WHERE c.status='processing' AND l.expires>? LIMIT 1",now)].length)
       return new Response(null,{status:204});
@@ -787,3 +811,4 @@ export class SQLitePreviewBucket {
   }
   async delete(key) { this.sql('DELETE FROM preview_chunks WHERE key=?',key); this.sql('DELETE FROM preview_objects WHERE key=?',key); }
 }
+

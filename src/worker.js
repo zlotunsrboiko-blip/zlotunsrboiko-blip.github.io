@@ -37,6 +37,8 @@ export default {
     const asset = await env.ASSETS.fetch(request);
     const response = new Response(asset.body, asset);
     for (const [key, value] of Object.entries(securityHeaders)) response.headers.set(key, value);
+    if(path==='/local-render.html'||path.startsWith('/vendor/ffmpeg/'))response.headers.set('Content-Security-Policy',"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self' https://cdn.jsdelivr.net blob:; media-src 'self' blob:; img-src 'self' data:; base-uri 'none'; form-action 'none'");
     return response;
   }
 };
+

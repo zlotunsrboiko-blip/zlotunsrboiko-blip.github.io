@@ -528,3 +528,20 @@ test('cabinet deletion releases exact direct source, keeps active advert and rej
   const ready=await make('ready.mov','source');const r=await(await queue.claim()).json();await queue.renderer(new Request('https://video/ready',{method:'POST',headers:{'X-Render-Lease':r.lease,'Content-Type':'video/mp4','Content-Length':'5'},body:new Uint8Array(5)}),'/'+ready+'/ready');
   assert.equal((await queue.preview(String(ready))).status,200);assert.equal((await call('jobs/'+ready+'/delete')).status,200);assert.equal((await queue.preview(String(ready))).status,404);assert.equal((await read()).quota.available,700000000-5);
 });
+
+
+test('manual MP4 moves straight to private ready preview without a renderer or reserved source',async t=>{
+  const {env,queue,read}=fixture(t,{VIDEO_OWNER_IDS:'7',VIDEO_TELEGRAM_MODE:'poll',VIDEO_RENDERER_MODE:'pull',VIDEO_PREVIEW_STORAGE:'sqlite',VIDEO_RENDERER_SECRET:'separate-renderer-key-32-chars-or-more'});
+  const upload=(path,body,raw=false)=>worker.fetch(new Request(root+'/api/marketing/upload'+path,{method:body===undefined?'GET':'POST',headers:{'X-App-Request':'digital-goods','X-App-Password':password,'Content-Type':raw?'application/octet-stream':'application/json'},...(body===undefined?{}:{body:raw?body:JSON.stringify(body)})}),env);
+  assert.equal((await read()).rendererOnline,false);
+  assert.equal((await upload('/start',{size:30000001,name:'local.mp4',kind:'ready'})).status,400);
+  const bytes=new Uint8Array(600000).map((_,i)=>i%251);bytes.set([0,0,0,24,102,116,121,112],0);
+  const start=await(await upload('/start',{size:bytes.length,name:'local.mp4',kind:'ready'})).json(),p='/'+start.uploadId;
+  assert.equal((await upload(p+'/chunk/0',bytes.slice(0,524288),true)).status,200);
+  assert.equal((await upload(p+'/chunk/1',bytes.slice(524288),true)).status,200);
+  const result=await(await upload(p+'/finish',{})).json();assert.ok(result.jobId);
+  assert.equal((await(await upload(p+'/finish',{})).json()).jobId,result.jobId);
+  const state=await read();assert.equal(state.jobs.find(j=>j.id===String(result.jobId)).status,'ready');assert.equal(state.quota.available,700000000);
+  const preview=await queue.preview(String(result.jobId));assert.equal(preview.status,200);assert.deepEqual(new Uint8Array(await preview.arrayBuffer()),bytes);
+  assert.equal((await queue.claim()).status,204);assert.equal((await read()).rendererOnline,true);
+});

@@ -1,5 +1,6 @@
 'use strict';
 window.marketingWorkspace=(()=>{
+  const localRenderURL=new URL('local-render.html',document.currentScript.src).href;
   let panel,request,generation=0,refreshTimer,mediaUrl,previewGeneration=0,pairGeneration=0,uploadController,uploadId,selectedJob;const deleting=new Set();
   const h=(tag,cls,txt)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(txt!=null)n.textContent=txt;return n;};
   const statuses={queued:'В очереди',processing:'Рендеринг',ready:'Готово',failed:'Ошибка',cancelled:'Отменено',uncertain:'Проверить отправку'};
@@ -9,12 +10,13 @@ window.marketingWorkspace=(()=>{
       <div class="mk-shell">
         <header class="mk-head"><div class="mk-heading"><span class="mk-kicker"><span class="mk-orbit"></span> DIGITAL GOODS / STUDIO</span><h1>Рекламный кабинет</h1><p>Видео, задачи и результаты — в одном пространстве.</p></div><div class="mk-chip"><i></i><span id="mk-connection">Проверяем подключение</span></div></header>
         <div class="mk-grid">
-          <section class="mk-card mk-queue"><div class="mk-card-title"><div><h2>Очередь роликов</h2></div><button class="mk-btn" id="mk-refresh" type="button" aria-label="Обновить очередь">↻</button></div><div id="mk-counts" class="mk-counts"><div><b>—</b><span>В очереди</span></div><div><b>—</b><span>В работе</span></div><div><b>—</b><span>Готово</span></div></div><div id="mk-jobs" class="mk-jobs" aria-live="polite"><p class="mk-muted">Загрузка задач…</p></div></section>
+          <section class="mk-card mk-queue"><div class="mk-card-title"><div><h2>Очередь роликов</h2></div><button class="mk-btn" id="mk-refresh" type="button" aria-label="Обновить очередь">↻</button></div><p class="mk-muted" id="mk-renderer-state">Проверяем рендерер…</p><div id="mk-counts" class="mk-counts"><div><b>—</b><span>В очереди</span></div><div><b>—</b><span>В работе</span></div><div><b>—</b><span>Готово</span></div></div><div id="mk-jobs" class="mk-jobs" aria-live="polite"><p class="mk-muted">Загрузка задач…</p></div></section>
           <section class="mk-card mk-preview"><details id="mk-insert-details"><summary><span>Рекламная вставка</span><small id="mk-insert">Проверяем…</small></summary><p class="mk-muted">Чтобы заменить вставку, выберите «Рекламная вставка» при загрузке или отправьте /insert боту. Текущая вставка сохранится до успешной замены.</p><div id="mk-insert-jobs" class="mk-jobs"></div></details><p id="mk-quota" class="mk-muted"></p></section>
-          <section class="mk-card mk-input"><h2>Telegram</h2><p class="mk-muted">Отправьте боту MP4 или MOV с разрешённым к использованию материалом. Длительность не ограничена заранее; облачный Telegram Bot API скачивает до 20 МБ на файл. Чтобы заменить рекламу, нажмите в боте «Заменить рекламу» или отправьте <code>/insert</code>, затем пришлите один файл. Подпись не нужна, можно поделиться из галереи.</p><div id="mk-bot-state" class="mk-pill">Ожидает подключения</div><div id="mk-pair" hidden><button type="button" class="mk-btn" id="mk-pair-btn">Подключить Telegram</button><p class="mk-muted" id="mk-pair-message"></p></div><p class="mk-muted">Команды: /status, /cancel, /cancel all.</p><div id="mk-upload" hidden><h3>Загрузка с устройства</h3><p class="mk-muted">Для крупных файлов, которые Telegram Bot API не скачивает.</p><select id="mk-upload-kind" aria-label="Тип файла"><option value="source">Обычное видео</option><option value="insert">Рекламная вставка</option></select><input id="mk-upload-file" type="file" accept="video/mp4,video/quicktime,.mp4,.mov" aria-label="Видеофайл"><div class="mk-upload-actions"><button class="mk-btn" id="mk-upload-send" type="button">Загрузить</button><button class="mk-btn" id="mk-upload-cancel" type="button" disabled>Отмена</button></div><p class="mk-muted" id="mk-upload-progress" role="status"></p></div></section>
+          <section class="mk-card mk-input"><h2>Ручная сборка</h2><p class="mk-muted">Выберите основной ролик и рекламную вставку. Сборка на вашем компьютере, без ожидания облачной очереди.</p><a id="mk-local-render" class="mk-btn" target="_blank" rel="noopener">Собрать видео</a><h2>Telegram</h2><p class="mk-muted">Отправьте боту MP4 или MOV с разрешённым к использованию материалом. Длительность не ограничена заранее; облачный Telegram Bot API скачивает до 20 МБ на файл. Чтобы заменить рекламу, нажмите в боте «Заменить рекламу» или отправьте <code>/insert</code>, затем пришлите один файл. Подпись не нужна, можно поделиться из галереи.</p><div id="mk-bot-state" class="mk-pill">Ожидает подключения</div><div id="mk-pair" hidden><button type="button" class="mk-btn" id="mk-pair-btn">Подключить Telegram</button><p class="mk-muted" id="mk-pair-message"></p></div><p class="mk-muted">Команды: /status, /cancel, /cancel all.</p><div id="mk-upload" hidden><h3>Загрузка с устройства</h3><p class="mk-muted">Для крупных файлов, которые Telegram Bot API не скачивает.</p><select id="mk-upload-kind" aria-label="Тип файла"><option value="source">Обычное видео</option><option value="insert">Рекламная вставка</option><option value="ready">Готовое видео (MP4)</option></select><input id="mk-upload-file" type="file" accept="video/mp4,video/quicktime,.mp4,.mov" aria-label="Видеофайл"><div class="mk-upload-actions"><button class="mk-btn" id="mk-upload-send" type="button">Загрузить</button><button class="mk-btn" id="mk-upload-cancel" type="button" disabled>Отмена</button></div><p class="mk-muted" id="mk-upload-progress" role="status"></p></div></section>
           <section class="mk-card mk-output"><h2>Готовое видео</h2><p class="mk-muted">Выберите готовый ролик в очереди. Видео загружается только по запросу. Выберите ролик, чтобы создать черновик или запланировать публикацию в Buffer.</p><div id="mk-player" aria-live="polite"></div></section>
         </div><p id="mk-error" class="mk-error" role="status"></p>
       </div>`;
+    panel.querySelector('#mk-local-render').href=localRenderURL;
     panel.querySelector('#mk-refresh').addEventListener('click',refresh);
     panel.querySelector('#mk-pair-btn').addEventListener('click',pair);
     panel.querySelector('#mk-upload-send').addEventListener('click',upload);
@@ -111,7 +113,7 @@ window.marketingWorkspace=(()=>{
         progress.textContent='Загрузка · '+Math.floor(100*part.received/file.size)+'%';
       }
       if(signal.aborted)throw new Error('Загрузка отменена');
-      await retry(base+'/'+uploadId+'/finish',{method:'POST'});uploadId=null;node.value='';progress.textContent='Файл принят в очередь.';refresh();
+      await retry(base+'/'+uploadId+'/finish',{method:'POST'});uploadId=null;node.value='';progress.textContent=kind==='ready'?'Готовое видео сохранено.':'Файл принят в очередь.';refresh();
     }catch(e){
       if(uploadId){try{await request(base+'/'+uploadId+'/abort',{method:'POST'});}catch{}}
       progress.textContent=signal.aborted?'Загрузка отменена; проверьте очередь, если она уже завершилась.':e.message;
@@ -145,6 +147,7 @@ window.marketingWorkspace=(()=>{
       const data=await request('/api/marketing/status');if(seq!==generation||!view())return;
       panel.querySelector('#mk-connection').textContent=data.transport==='webhook'?(data.connected?'Telegram подключён':'Готов к привязке'):data.pollerReady===false?'Приёмщик не запущен':data.connected?'Бот подключён':'Ожидает настройки';
       panel.querySelector('#mk-bot-state').textContent=data.transport==='webhook'?(data.connected?(data.pollerReady===false?'Приём включён · рендерер ожидается':'Подключён через Telegram'):'Нужна привязка владельца'):data.pollerReady===false?'Ожидает облачный приёмщик':data.connected?'Подключён':data.canPair?'Нужна привязка владельца':'Ожидает настройки сервера';
+      panel.querySelector('#mk-renderer-state').textContent=data.rendererOnline?'Облачный рендерер подключён':data.rendererOnline===false?'Облачный рендерер не отвечает. Используйте ручную сборку.':'Проверяем рендерер…';
       panel.querySelector('#mk-pair').hidden=!data.canPair;
       panel.querySelector('#mk-upload').hidden=!(data.connected&&data.directUpload);
       if(data.connected){pairGeneration++;panel.querySelector('#mk-pair-message').replaceChildren();panel.querySelector('#mk-pair-btn').disabled=false;}
@@ -161,3 +164,4 @@ window.marketingWorkspace=(()=>{
   }
   return {open(root,api){panel=root;request=api;if(!panel.querySelector('.mk-shell'))layout();clearInterval(refreshTimer);refresh();refreshTimer=setInterval(()=>{if(view()&&!document.hidden)refresh();},10000);},close(){clearInterval(refreshTimer);generation++;pairGeneration++;panel?.querySelector('#mk-pair-message')?.replaceChildren();if(panel?.querySelector('#mk-pair-btn'))panel.querySelector('#mk-pair-btn').disabled=false;clearPreview();}};
 })();
+
