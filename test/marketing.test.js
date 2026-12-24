@@ -41,7 +41,10 @@ function fixture(t,extra={}) {
   };
   const queue = new VideoQueue({id:'test',storage},env);
   const sent=[];
-  queue.telegram = async (method,payload) => {sent.push({method,payload}); return true;};
+  queue.telegram = async (method,payload) => {sent.push({method,payload});
+    if(method==='getMe')return {is_bot:true,username:'ZlotunVideoStudioBot'};
+    if(method==='getWebhookInfo')return {url:'https://digital-goods-service.zlotunsr-boiko.workers.dev/webhooks/marketing/telegram'};
+    return true;};
   queue.render = async (file,ad) => {
     if (file==='file_4') throw new Error('Bad insert');
     if (ad) return new Blob([file,ad]).stream();
@@ -201,7 +204,7 @@ test('pairing is admin-authenticated, expiring, single-use, private, and does no
   const next=await (await pair()).json();
   assert.match(next.code,/^[a-f0-9]{32}$/);
   assert.notEqual(old.code,next.code);
-  assert.deepEqual(sent[0].payload,{url:'https://digital-goods-service.zlotunsr-boiko.workers.dev/webhooks/marketing/telegram',
+  assert.deepEqual(sent.find(v=>v.method==='setWebhook').payload,{url:'https://digital-goods-service.zlotunsr-boiko.workers.dev/webhooks/marketing/telegram',
     secret_token:secret,allowed_updates:['message'],max_connections:1,drop_pending_updates:false});
   assert.equal(JSON.stringify(next).includes(env.VIDEO_BOT_TOKEN),false);
   assert.equal((await hook(env,2,{text:'/pair '+old.code})).status,204);
@@ -254,4 +257,30 @@ test('batch percentages, partial success, failure reasons, cancellation and repl
   assert.equal((await hook(env,7,{text:'/cancel'})).status,204);
   assert.equal((await read()).jobs.find(j=>j.name==='8.mov').status,'queued');
   assert.equal((await r('/claim')).status,200);
+});
+
+test('pairing exposes only safe stage diagnostics, rejects wrong bot and invalidates failed code',async t=>{
+  const {env,queue}=fixture(t,{VIDEO_OWNER_IDS:''});
+  const pair=()=>worker.fetch(new Request(root+'/api/marketing/pair',{method:'POST',
+    headers:{'X-App-Request':'digital-goods','X-App-Password':password,'Content-Type':'application/json'},body:'{}'}),env);
+  const old=globalThis.fetch;
+  try {
+    let called=[];
+    globalThis.fetch=async (url,options)=>{
+      called.push(url);
+      return Response.json({ok:false,error_code:401,description:'secret '+env.VIDEO_BOT_TOKEN+' no access'},{status:401});
+    };
+    queue.telegram=VideoQueue.prototype.telegram;
+    const invalid=await pair();assert.equal(invalid.status,502);
+    const result=await invalid.json();assert.match(result.error,/getMe.*401/);
+    assert.equal(JSON.stringify(result).includes(env.VIDEO_BOT_TOKEN),false);
+    assert.equal(called.length,1);assert.equal([...queue.sql('SELECT * FROM pairing')].length,0);
+    globalThis.fetch=async ()=>Response.json({ok:true,result:{is_bot:true,username:'OtherBot'}});
+    assert.match((await (await pair()).json()).error,/не к ZlotunVideoStudioBot/);
+    globalThis.fetch=async (url)=>url.endsWith('getMe')
+      ? Response.json({ok:true,result:{is_bot:true,username:'ZlotunVideoStudioBot'}})
+      : Response.json({ok:false,error_code:400,description:'bad webhook: failed to resolve host '+env.VIDEO_BOT_TOKEN},{status:400});
+    const webhook=await (await pair()).json();assert.match(webhook.error,/setWebhook.*DNS/);
+    assert.equal(JSON.stringify(webhook).includes(env.VIDEO_BOT_TOKEN),false);
+  } finally {globalThis.fetch=old;}
 });

@@ -18,6 +18,37 @@ const ERROR_TEXT = Object.freeze({
 const errorText = code => Object.hasOwn(ERROR_TEXT,code) ? ERROR_TEXT[code] : ERROR_TEXT.render;
 const WEBHOOK_URL='https://digital-goods-service.zlotunsr-boiko.workers.dev/webhooks/marketing/telegram';
 const ignored=()=>new Response(null,{status:204});
+const TG_FAILURES=Object.freeze({
+  timeout:'Telegram не ответил за отведённое время. Повторите попытку.',
+  network:'Cloudflare не смог соединиться с api.telegram.org.',
+  format:'Telegram вернул некорректный ответ.',
+  auth:'Telegram отклонил токен бота (401/404). Проверьте VIDEO_BOT_TOKEN в секретах.',
+  forbidden:'Telegram отказал в доступе к боту (403).',
+  rate:'Telegram ограничил частоту запросов (429). Повторите позднее.',
+  url:'Telegram не может использовать адрес вебхука (DNS, HTTPS или порт).',
+  secret:'Telegram отклонил секрет вебхука. Проверьте VIDEO_WEBHOOK_SECRET.',
+  server:'Telegram временно недоступен (5xx). Повторите позднее.',
+  bad_request:'Telegram отклонил параметры вебхука (400).',
+  wrong_bot:'Токен относится не к ZlotunVideoStudioBot. Проверьте секрет, не публикуя его.',
+  unregistered:'Telegram не подтвердил зарегистрированный HTTPS-адрес вебхука.',
+  unknown:'Не удалось подтвердить подключение Telegram.'
+});
+class TelegramFailure extends Error {
+  constructor(stage,code) { super(stage+' · '+TG_FAILURES[code]);this.stage=stage;this.code=code; }
+}
+function telegramFailure(stage,status,description='') {
+  if(status===401||status===404)return new TelegramFailure(stage,'auth');
+  if(status===403)return new TelegramFailure(stage,'forbidden');
+  if(status===429)return new TelegramFailure(stage,'rate');
+  if(status>=500)return new TelegramFailure(stage,'server');
+  if(status===400){
+    const value=typeof description==='string'?description.toLowerCase():'';
+    if(/secret.token|secret token|secret_token/.test(value))return new TelegramFailure(stage,'secret');
+    if(/webhook|https|dns|resolve|certificate|ssl|port|host|url/.test(value))return new TelegramFailure(stage,'url');
+    return new TelegramFailure(stage,'bad_request');
+  }
+  return new TelegramFailure(stage,'unknown');
+}
 async function digest(value) {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value))),
     n=>n.toString(16).padStart(2,'0')).join('');
@@ -50,12 +81,20 @@ export class VideoQueue {
   }
 
   async telegram(method, payload) {
-    const response=await fetch('https://api.telegram.org/bot'+this.env.VIDEO_BOT_TOKEN+'/'+method,{
-      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),
-      redirect:'error',signal:AbortSignal.timeout(10000)
-    });
-    const data=await response.json();
-    if (!response.ok || !data.ok) throw new Error('Telegram request unavailable');
+    let response, data;
+    try {
+      response=await fetch('https://api.telegram.org/bot'+this.env.VIDEO_BOT_TOKEN+'/'+method,{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),
+        redirect:'error',signal:AbortSignal.timeout(30000)
+      });
+    } catch (e) {
+      throw new TelegramFailure(method,e?.name==='TimeoutError'||e?.name==='AbortError'?'timeout':'network');
+    }
+    try { data=await response.json(); } catch { 
+      if(!response.ok)throw telegramFailure(method,response.status);
+      throw new TelegramFailure(method,'format');
+    }
+    if (!response.ok || !data?.ok) throw telegramFailure(method,Number(data?.error_code)||response.status,data?.description);
     return data.result;
   }
 
@@ -74,9 +113,20 @@ export class VideoQueue {
     // Store only the hash. A new request invalidates the previous code.
     this.sql('INSERT OR REPLACE INTO pairing VALUES (1,?,?)',hashed,Date.now()+10*60*1000);
     try {
+      const me=await this.telegram('getMe',{});
+      if(!me?.is_bot||String(me.username||'').toLowerCase()!=='zlotunvideostudiobot')
+        throw new TelegramFailure('getMe','wrong_bot');
       await this.telegram('setWebhook',{url:WEBHOOK_URL,secret_token:this.env.VIDEO_WEBHOOK_SECRET,
         allowed_updates:['message'],max_connections:1,drop_pending_updates:false});
-    } catch { return Response.json({error:'Telegram не подтвердил вебхук. Попробуйте ещё раз.'},{status:502}); }
+      const info=await this.telegram('getWebhookInfo',{});
+      if(info?.url!==WEBHOOK_URL)throw new TelegramFailure('getWebhookInfo','unregistered');
+    } catch(e) {
+      // Only fixed stage and predefined diagnostic reason; neither Telegram's raw error
+      // nor a token, secret or private chat is present in any response/log.
+      const current=[...this.sql('SELECT digest FROM pairing WHERE id=1')][0];
+      if(current?.digest===hashed)this.sql('DELETE FROM pairing WHERE id=1');
+      return Response.json({error:e instanceof TelegramFailure?e.message:TG_FAILURES.unknown},{status:502});
+    }
     return Response.json({code,expiresIn:600,botUrl:'https://t.me/ZlotunVideoStudioBot'});
   }
 
