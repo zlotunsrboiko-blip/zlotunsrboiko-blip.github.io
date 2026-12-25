@@ -1,0 +1,6 @@
+const DB='zlotun-manual-render-v1', STORE='assets', KEY='advert';
+function openDB(){return new Promise((resolve,reject)=>{if(!globalThis.indexedDB){reject(Error('Хранилище браузера недоступно.'));return;}const r=indexedDB.open(DB,1);r.onupgradeneeded=()=>{r.result.createObjectStore(STORE);};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.onblocked=()=>reject(Error('Хранилище занято.'));});}
+async function dbAction(mode,action){const db=await openDB();try{return await new Promise((resolve,reject)=>{const tx=db.transaction(STORE,mode),r=action(tx.objectStore(STORE));tx.oncomplete=()=>resolve(r.result);tx.onerror=()=>reject(tx.error||r.error);tx.onabort=()=>reject(tx.error||Error('Хранилище недоступно.'));});}finally{db.close();}}
+export async function savedAdvert(){const record=await dbAction('readonly',s=>s.get(KEY));return record?.blob instanceof Blob&&record.blob.size>0?{file:new File([record.blob],record.name||'Вставка.mov',{type:record.blob.type,lastModified:record.lastModified||0}),origin:record.origin||'manual'}:null;}
+export async function rememberAdvert(file,origin='manual'){if(!(file instanceof Blob)||!file.size)throw Error('Пустой файл.');await dbAction('readwrite',s=>s.put({blob:file,name:file.name,lastModified:file.lastModified,origin},KEY));}
+export async function forgetAdvert(){await dbAction('readwrite',s=>s.delete(KEY));}

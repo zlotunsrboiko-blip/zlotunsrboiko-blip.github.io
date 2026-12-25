@@ -1,15 +1,20 @@
 import { FFmpeg } from './vendor/ffmpeg/index.js';
+import {savedAdvert,rememberAdvert,forgetAdvert} from './local-render-store.js?v=13';
 const $=id=>document.getElementById(id);
 const source=$('source'),advert=$('advert'),start=$('start'),cancel=$('cancel'),status=$('status'),progress=$('progress'),preview=$('preview'),download=$('download'),result=$('result');
 const coreURL=new URL('./vendor/ffmpeg/ffmpeg-core.js',import.meta.url).href;
 const wasmCDN='https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.13.0/dist/esm/ffmpeg-core.wasm';
 const wasmSHA='835a6df221f059011db44c2d3a77bdfc3028518e505e9deb05c380ccc6fd5996';
 const MB=n=>(n/1e6).toLocaleString('ru-RU',{maximumFractionDigits:1})+' МБ';
-let ff=null,runId=0,outURL,abort,wasmBytes;
+let ff=null,runId=0,outURL,abort,wasmBytes,stored=null,storageReady=false;
+const choice=$('advert-choice'),picker=$('advert-picker'),remember=$('remember-ad'),forget=$('forget-ad'),storageInfo=$('ad-storage');
+const chosenAdvert=()=>choice.value==='saved'?stored?.file:advert.files[0];
 function message(text,p,error=false){status.textContent=text;status.classList.toggle('error',error);if(p!=null)progress.value=p;}
-function update(){for(const [input,n] of [[source,'source-meta'],[advert,'advert-meta']]){const f=input.files[0];$(n).textContent=f?f.name+' · '+MB(f.size):'MP4 или MOV';}start.disabled=!!ff||!source.files.length||!advert.files.length;}
-source.addEventListener('change',update);advert.addEventListener('change',update);
-function stop(){if(!ff)return;runId++;abort?.abort();ff.terminate();ff=null;cancel.disabled=true;source.disabled=advert.disabled=$('resolution').disabled=false;message('Сборка остановлена.',0);update();}
+function update(){const src=source.files[0],ad=chosenAdvert();$('source-meta').textContent=src?src.name+' · '+MB(src.size):'MP4 или MOV';$('advert-meta').textContent=ad?ad.name+' · '+MB(ad.size):'Выберите рекламную вставку';choice.options[0].disabled=!stored;picker.hidden=choice.value==='saved';remember.parentElement.hidden=choice.value==='saved';forget.hidden=!stored;choice.disabled=!!ff||!storageReady;forget.disabled=!!ff;start.disabled=!!ff||!storageReady||!src||!ad;}
+source.addEventListener('change',update);advert.addEventListener('change',update);choice.addEventListener('change',update);
+forget.addEventListener('click',async()=>{if(ff)return;try{await forgetAdvert();stored=null;choice.value='file';storageInfo.textContent='Сохранённая вставка удалена с устройства.';update();}catch{storageInfo.textContent='Не удалось удалить локальную копию.';}});
+async function initAdvert(){try{stored=await savedAdvert();choice.value=stored?'saved':'file';storageInfo.textContent=stored?(stored.origin==='upload'?'Последняя загруженная вставка на этом устройстве. Серверный статус не влияет на ручную сборку.':'Сохранено только в этом браузере.'):'Первый раз выберите нужную вставку; дальше она будет подставляться автоматически.';}catch{choice.value='file';storageInfo.textContent='Локальное хранилище недоступно; можно указать файл вручную.';}finally{storageReady=true;update();}}
+function stop(){if(!ff)return;runId++;abort?.abort();ff.terminate();ff=null;cancel.disabled=true;source.disabled=advert.disabled=$('resolution').disabled=remember.disabled=false;message('Сборка остановлена.',0);update();}
 cancel.addEventListener('click',stop);
 async function getWasm(signal){
  if(!wasmBytes){const r=await fetch(wasmCDN,{credentials:'omit',signal});if(!r.ok)throw Error('Не удалось скачать модуль обработки. Проверь интернет и повтори.');
@@ -52,10 +57,10 @@ async function compose(engine,src,ad,w){
  return {bytes:await engine.readFile('out.mp4'),duration:duration(checked)};
 }
 start.addEventListener('click',async()=>{
- if(ff||!source.files[0]||!advert.files[0])return;
- const src=source.files[0],ad=advert.files[0],w=Number($('resolution').value);
+ if(ff||!source.files[0]||!chosenAdvert())return;
+ const src=source.files[0],ad=chosenAdvert(),w=Number($('resolution').value),save=choice.value==='file'&&remember.checked;
  const id=++runId,engine=ff=new FFmpeg();abort=new AbortController();let wasmURL;
- source.disabled=advert.disabled=$('resolution').disabled=true;start.disabled=true;cancel.disabled=false;result.hidden=true;
+ source.disabled=advert.disabled=$('resolution').disabled=choice.disabled=forget.disabled=remember.disabled=true;start.disabled=true;cancel.disabled=false;result.hidden=true;
  if(outURL){URL.revokeObjectURL(outURL);outURL=null;preview.removeAttribute('src');}
  try{
   message('Загружаем движок обработки (первый запуск)…',2);
@@ -68,9 +73,10 @@ start.addEventListener('click',async()=>{
   const out=await compose(engine,'/inputs/source.mov','/inputs/ad.mov',w);if(id!==runId)return;
   // No network access to the user's files; only local Blob download.
   const blob=new Blob([out.bytes],{type:'video/mp4'});outURL=URL.createObjectURL(blob);preview.src=outURL;download.href=outURL;
-  $('result-meta').textContent=out.duration.toFixed(1)+' сек · '+MB(blob.size);result.hidden=false;message('Готово. Можно посмотреть или скачать.',100);
+  $('result-meta').textContent=out.duration.toFixed(1)+' сек · '+MB(blob.size)+' · Вставка: '+ad.name;result.hidden=false;message('Готово. Можно посмотреть или скачать.',100);
+  if(save){try{await rememberAdvert(ad);if(id!==runId)return;stored={file:ad,origin:'manual'};choice.value='saved';advert.value='';storageInfo.textContent='Вставка сохранена для следующих сборок.';}catch{storageInfo.textContent='Видео готово, но не удалось запомнить вставку: хранилище браузера недоступно или заполнено.';}}
  }catch(e){if(id===runId)message(e?.message||'Сборка не завершилась.',null,true);}
- finally{if(wasmURL)URL.revokeObjectURL(wasmURL);if(id===runId){engine.terminate();ff=null;cancel.disabled=true;source.disabled=advert.disabled=$('resolution').disabled=false;update();}}
+ finally{if(wasmURL)URL.revokeObjectURL(wasmURL);if(id===runId){engine.terminate();ff=null;cancel.disabled=true;source.disabled=advert.disabled=$('resolution').disabled=remember.disabled=false;update();}}
 });
 window.addEventListener('pagehide',()=>{if(ff)ff.terminate();if(outURL)URL.revokeObjectURL(outURL);});
-update();
+update();initAdvert();
