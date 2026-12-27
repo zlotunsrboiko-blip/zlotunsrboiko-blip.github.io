@@ -7,6 +7,9 @@ import pathlib
 import sys
 import tempfile
 import time
+import threading
+import contextlib
+import shutil
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,9 +36,12 @@ class Client:
         self.secret = secret
         self.opener = urllib.request.build_opener(NoRedirect())
         self.opener.addheaders = [('User-agent','ZlotunVideoRenderer/1.0')]
+        configured=os.environ.get('VIDEO_WORK_ROOT')
+        self.work_root=pathlib.Path(configured) if configured else None
+        if self.work_root:self.work_root.mkdir(parents=True,exist_ok=True)
 
     def request(self, path, *, lease=None, data=None, method='GET', limit=4096, content_type=None):
-        headers = {'Authorization': 'Bearer ' + self.secret}
+        headers = {'Authorization': 'Bearer ' + self.secret,'X-Render-Heartbeat':'v1'}
         if lease:
             headers['X-Render-Lease'] = lease
         if content_type:
@@ -78,8 +84,27 @@ class Client:
             return self.request(prefix+'/'+stage, lease=lease, data=json.dumps(payload).encode(),
                                 method='POST',content_type='application/json')
 
+        stop_heartbeat=threading.Event()
+        lease_lost=threading.Event()
+        def heartbeat():
+            while not stop_heartbeat.wait(25):
+                try:self.request(prefix+'/heartbeat',lease=lease,data=b'',method='POST')
+                except urllib.error.HTTPError as error:
+                    if error.code==404:return # backwards compatibility with prior server
+                    if error.code==409:lease_lost.set();return
+                except (OSError,ValueError,urllib.error.URLError):pass
+        heartbeat_thread=threading.Thread(target=heartbeat,daemon=True)
+        heartbeat_thread.start()
+        work_root=getattr(self,'work_root',None)
+        if work_root:
+            work_root.mkdir(parents=True,exist_ok=True)
+            jobdir=work_root/str(job_id);jobdir.mkdir(exist_ok=True)
+            now=time.time()
+            for previous in work_root.iterdir():
+                if previous.name.isdecimal() and previous!=jobdir and previous.is_dir() and not previous.is_symlink() and now-previous.stat().st_mtime>86400:
+                    shutil.rmtree(previous,ignore_errors=True)
         try:
-            with tempfile.TemporaryDirectory() as work:
+            with contextlib.nullcontext(str(jobdir)) if work_root else tempfile.TemporaryDirectory() as work:
                 src, ad, out = (pathlib.Path(work)/x for x in ('source.mov','insert.mov','ready.mp4'))
                 source_status, source = self.fetch_input_to_path(prefix,'source',lease,src)
                 if source_status != 200 or not source:
@@ -107,8 +132,17 @@ class Client:
                         return True
                     report('progress', {'percent':50})
                     print(f'Job {job_id}: FFmpeg started',flush=True)
+                    marker=out.with_suffix('.complete')
                     try:
-                        render(src, ad, out)
+                        if not (out.exists() and marker.exists()):
+                            out.unlink(missing_ok=True);marker.unlink(missing_ok=True)
+                            render(src, ad, out)
+                            validate(out,False)
+                            marker.write_text(str(out.stat().st_size),encoding='ascii')
+                        else:
+                            validate(out,False)
+                            if marker.read_text(encoding='ascii')!=str(out.stat().st_size):
+                                raise ValueError('Cached output invalid')
                     except RenderTimeoutError:
                         report('failed', {'code':'render_timeout'})
                         return True
@@ -125,9 +159,11 @@ class Client:
                 print(f'Job {job_id}: encoded',flush=True)
                 report('progress', {'percent':80})
                 report('progress', {'percent':95})
+                if lease_lost.is_set():return True
                 self.request(prefix+'/ready', lease=lease, data=output, method='POST',
                              content_type=None if is_insert else 'video/mp4')
                 print(f'Job {job_id}: finished', flush=True)
+                if work_root:shutil.rmtree(jobdir,ignore_errors=True)
                 return True
         except urllib.error.HTTPError as error:
             if error.code == 409:
@@ -146,6 +182,8 @@ class Client:
             try:report('failed',{'code':'download'})
             except Exception:print(f'Job {job_id}: failure acknowledgement pending',flush=True)
             return True
+        finally:
+            stop_heartbeat.set()
 
 
 def main():

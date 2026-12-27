@@ -622,7 +622,7 @@ export class VideoQueue {
     return Response.json({counts,active,readyVideos,checkedAt:Date.now()},{headers:{'Cache-Control':'no-store'}});
   }
 
-  async claim() {
+  async claim(heartbeat=false) {
     const now = Date.now();
     const last=[...this.sql('SELECT lastSeen FROM renderer_state WHERE id=1')][0]?.lastSeen||0;
     if(now-last>20000)this.sql('INSERT INTO renderer_state VALUES(1,?) ON CONFLICT(id) DO UPDATE SET lastSeen=excluded.lastSeen',now);
@@ -632,16 +632,17 @@ export class VideoQueue {
     for (let i=0;i<50;i++) {
       const job = this.pending();
       if (!job) return new Response(null,{status:204});
-      const old = [...this.sql('SELECT attempts FROM leases WHERE id=?',job.id)][0];
+      const old = [...this.sql('SELECT attempts,expires FROM leases WHERE id=?',job.id)][0];
+      if(job.status==='queued'&&old?.expires>now)return new Response(null,{status:204});
       const ad = job.isInsert ? true : [...this.sql('SELECT file FROM inserts WHERE owner=? AND message<?',job.owner,job.message)][0];
       if (!this.ownerIds().includes(job.owner) || (old?.attempts || 0)>=3 || !ad) {
         await this.updateJob(job,'failed',!this.ownerIds().includes(job.owner)?'owner':!ad?'missing_insert':'retries');
         continue;
       }
-      const nonce=crypto.randomUUID(), expires=now+15*60*1000;
+      const nonce=crypto.randomUUID(), expires=now+(heartbeat?120000:15*60*1000);
       this.sql(`INSERT INTO leases (id,nonce,expires,attempts) VALUES(?,?,?,1)
         ON CONFLICT(id) DO UPDATE SET nonce=excluded.nonce,expires=excluded.expires,attempts=leases.attempts+1`,job.id,nonce,expires);
-      this.sql("UPDATE clips SET status='processing',progress=MAX(progress,10) WHERE id=?",job.id);
+      this.sql("UPDATE clips SET status='processing',progress=10 WHERE id=?",job.id);
       this.recordStage(job.id,'claimed');
       await this.notify(job.owner,'#'+job.id+' '+job.name+': обработка началась · '+Math.max(job.progress,10)+'%.'+this.summary(job),this.statusKey(job));
       return Response.json({id:job.id,lease:nonce,insert:!!job.isInsert});
@@ -658,9 +659,9 @@ export class VideoQueue {
 
   async renderer(req,path) {
     const empty = status => new Response(null,{status});
-    if (path==='/claim' && req.method==='POST') return this.claim();
+    if (path==='/claim' && req.method==='POST') return this.claim(req.headers.get('X-Render-Heartbeat')==='v1');
     if(path==='/diagnostics'&&req.method==='GET')return this.diagnostics();
-    const match=/^\/(\d{1,16})\/(source|ad|source-id|ad-id|source-data|ad-data|ready|failed|progress|retry)$/.exec(path);
+    const match=/^\/(\d{1,16})\/(source|ad|source-id|ad-id|source-data|ad-data|ready|failed|progress|retry|heartbeat)$/.exec(path);
     if (!match) return empty(404);
     const [,id,action]=match, nonce=req.headers.get('X-Render-Lease');
     const job=this.leased(id,nonce);
@@ -675,7 +676,9 @@ export class VideoQueue {
       if(dataRoute)return direct?this.directStream(direct,job,nonce):empty(404);
       if(onlyId){this.recordStage(id,action==='source-id'?'source_id_issued':'insert_id_issued');
         if(this.directId(file)&&!direct)return empty(404);
-        return Response.json(direct?{kind:'direct',size:direct.size}:{fileId:file},{headers:{'Cache-Control':'no-store'}});}
+        const version=await digest(file);
+        if(!this.leased(id,nonce))return empty(409);
+        return Response.json(direct?{kind:'direct',size:direct.size}:{fileId:file},{headers:{'Cache-Control':'no-store','X-Render-Input-Version':version}});}
       let clip;
       try { clip=await this.download(file); }
       catch { return empty(502); }
@@ -683,6 +686,12 @@ export class VideoQueue {
       return new Response(clip,{headers:{'Content-Type':'application/octet-stream','Content-Length':String(clip.size)}});
     }
     if (req.method!=='POST') return empty(405);
+    if(action==='heartbeat') {
+      const now=Date.now();
+      this.sql('UPDATE leases SET expires=? WHERE id=? AND nonce=?',now+120000,id,nonce);
+      this.sql('INSERT INTO renderer_state VALUES(1,?) ON CONFLICT(id) DO UPDATE SET lastSeen=excluded.lastSeen',now);
+      return empty(204);
+    }
     if (action==='progress' || action==='failed' || action==='retry') {
       // Only fixed stage values/error codes. Never expose diagnostic payloads or credentials.
       if (Number(req.headers.get('Content-Length')||0)>512) return empty(413);
@@ -693,7 +702,8 @@ export class VideoQueue {
         if(!current)return empty(409);
         if(current.attempts>=3){this.recordStage(id,'retry_limit');await this.updateJob(job,'failed','retries');return empty(204);}
         this.sql("UPDATE clips SET status='queued',progress=0 WHERE id=? AND status='processing'",id);
-        this.sql('UPDATE leases SET expires=0 WHERE id=? AND nonce=?',id,nonce);
+        const delay=req.headers.get('X-Render-Heartbeat')==='v1'?[30000,120000,600000][current.attempts-1]:0;
+        this.sql('UPDATE leases SET expires=? WHERE id=? AND nonce=?',delay?Date.now()+delay:0,id,nonce);
         this.recordStage(id,'retry_wait');
         await this.notify(job.owner,'Повтор обработки #'+id+': соединение прервалось, следующая попытка '+(current.attempts+1)+'/3.',this.statusKey(job));
         return empty(204);

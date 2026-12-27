@@ -34,7 +34,7 @@ class OutputLimitError(ValueError):
 
 def render(source, insert, output):
     with subprocess.Popen([sys.executable, 'overlay.py', source, insert, output],
-                          start_new_session=True, stdout=subprocess.DEVNULL,
+                          start_new_session=os.name!='nt', creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name=='nt' else 0, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as proc:
         try:
             result=proc.wait(timeout=240)
@@ -43,7 +43,9 @@ def render(source, insert, output):
             if output.stat().st_size>30_000_000:
                 raise OutputLimitError()
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            if os.name=='nt':
+                subprocess.run(['taskkill','/PID',str(proc.pid),'/T','/F'],check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+            else:os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
             raise RenderTimeoutError()
 

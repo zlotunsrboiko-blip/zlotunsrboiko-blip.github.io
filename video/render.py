@@ -25,7 +25,7 @@ def render(src, insert, out):
             cmd+=['-t',str(length),'-map','0:v:0','-map','0:a:0' if has_audio else '1:a:0','-vf','scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30','-af','aresample=48000,apad','-c:v','libx264','-preset','veryfast','-crf','22','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2','-movflags','+faststart',str(target)]
             run(*cmd); paths.append(target)
         concat=pathlib.Path(work)/'list.txt'
-        concat.write_text(''.join(f"file '{p}'\n" for p in paths))
+        concat.write_text(''.join(f"file '{p.name}'\n" for p in paths),encoding='utf-8')
         run('ffmpeg','-hide_banner','-loglevel','error','-y','-f','concat','-safe','0','-i',str(concat),'-c','copy','-movflags','+faststart',str(out))
     return probe(out)
 if __name__=='__main__':

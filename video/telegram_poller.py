@@ -2,6 +2,7 @@
 import argparse
 import base64
 import hashlib
+import shutil
 import hmac
 import json
 import os
@@ -27,10 +28,12 @@ TOKEN_PATTERN = re.compile(r'[1-9]\d{5,16}:[\w-]{25,256}', re.ASCII)
 
 
 def read_secret(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    if not path:raise ValueError('Private credential required')
+    if pathlib.Path(path).is_symlink():raise ValueError('Secret file cannot be symlink')
+    fd = os.open(path, os.O_RDONLY | getattr(os,'O_NOFOLLOW',0))
     with os.fdopen(fd, 'r') as f:
         mode = os.fstat(f.fileno()).st_mode
-        if not stat.S_ISREG(mode) or mode & 0o077:
+        if not stat.S_ISREG(mode) or (os.name!='nt' and mode & 0o077):
             raise ValueError('Secret file must be regular and private (0600)')
         value = f.read(1024).strip()
     if not value:
@@ -39,7 +42,7 @@ def read_secret(path):
 
 
 def private_write(path, data):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os,'O_NOFOLLOW',0), 0o600)
     with os.fdopen(fd, 'wb') as f:
         f.write(data)
         f.flush()
@@ -245,12 +248,32 @@ class PollingRenderer(Client):
 
 
     def fetch_input_to_path(self,prefix,which,lease,path):
-        status,value=self.request(prefix+'/'+which+'-id',lease=lease)
+        request=urllib.request.Request(self.base+prefix+'/'+which+'-id',headers={'Authorization':'Bearer '+self.secret,'X-Render-Lease':lease})
+        with self.opener.open(request,timeout=40) as response:
+            status=response.status;value=response.read(4097);version=response.headers.get('X-Render-Input-Version','')
         if status!=200:return status,0
+        if len(value)>4096:raise ValueError('Input metadata too large')
         meta=json.loads(value)
+        if not re.fullmatch(r'[a-f0-9]{64}',version):
+            version=hashlib.sha256(value).hexdigest() if meta.get('fileId') else ''
+        mark=path.with_suffix('.version')
+        cache=getattr(self,'work_root',None)
+        adcache=cache/'advert.mov' if cache and which=='ad' and version else None
+        admark=cache/'advert.version' if adcache else None
+        def cached(p,m):
+            return bool(version and p.is_file() and m.is_file() and m.read_text(encoding='ascii')==version+':'+str(p.stat().st_size) and p.stat().st_size>0)
+        if cached(path,mark):return 200,path.stat().st_size
+        # A changed or incomplete input makes any cached render invalid.
+        for p in (path.parent/'ready.mp4',path.parent/'ready.complete',path,mark):p.unlink(missing_ok=True)
+        if adcache and cached(adcache,admark):
+            shutil.copyfile(adcache,path);mark.write_text(version+':'+str(path.stat().st_size),encoding='ascii');return 200,path.stat().st_size
+        def finish():
+            if version:mark.write_text(version+':'+str(path.stat().st_size),encoding='ascii')
+            if adcache:
+                admark.unlink(missing_ok=True);shutil.copyfile(path,adcache);admark.write_text(version+':'+str(adcache.stat().st_size),encoding='ascii')
         if meta.get('kind')!='direct':
             status,data=self.download_telegram(meta['fileId'],which)
-            if status==200 and data:path.write_bytes(data)
+            if status==200 and data:path.write_bytes(data);finish()
             return status,len(data)
         size=meta.get('size')
         if not isinstance(size,int) or not 0<size<=700000000:raise ValueError('Invalid direct input size')
@@ -268,6 +291,7 @@ class PollingRenderer(Client):
                         if count>size:raise ValueError('Direct input exceeded size')
                         out.write(chunk)
                 if count!=size:raise OSError('Incomplete direct input')
+                finish()
                 return 200,count
             except (OSError,urllib.error.URLError):
                 path.unlink(missing_ok=True)
@@ -323,10 +347,10 @@ def valid_worker(url):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode',choices=['bootstrap','recover','verify','register-webhook','poller','notifier','renderer'])
+    parser.add_argument('mode',choices=['bootstrap','recover','verify','register-webhook','poller','notifier','renderer','check','auto-bridge'])
     parser.add_argument('--worker',default='https://digital-goods-service.zlotunsr-boiko.workers.dev')
-    parser.add_argument('--renderer-secret-file',required=True)
-    parser.add_argument('--bot-token-file',required=True)
+    parser.add_argument('--renderer-secret-file')
+    parser.add_argument('--bot-token-file')
     parser.add_argument('--private-key')
     parser.add_argument('--clear-webhook',action='store_true')
     parser.add_argument('--once',action='store_true')
@@ -337,12 +361,23 @@ def main():
             if not args.private_key:raise ValueError('Private key required')
             recover(args.worker,args.private_key,args.bot_token_file,args.renderer_secret_file)
             return 0
-        renderer_secret=read_secret(args.renderer_secret_file)
+        renderer_secret=os.environ.get('VIDEO_RENDERER_SECRET') or read_secret(args.renderer_secret_file)
         if args.mode=='bootstrap':
             if not args.private_key:raise ValueError('Private key required')
             bootstrap(args.worker,renderer_secret,args.private_key,args.bot_token_file)
             return 0
-        telegram=TelegramAPI(read_secret(args.bot_token_file))
+        telegram=TelegramAPI(os.environ.get('VIDEO_BOT_TOKEN') or read_secret(args.bot_token_file))
+        if args.mode in ('check','auto-bridge'):
+            telegram.verify_identity()
+            webhook=telegram.rpc('getWebhookInfo').get('url')
+            if webhook not in ('',None,WEBHOOK_URL):raise ValueError('Unrelated webhook')
+            if args.mode=='check':
+                client=PollingRenderer(args.worker,renderer_secret,telegram)
+                status,_=client.request('/diagnostics',limit=524288)
+                if status!=200:raise ValueError('Renderer auth failed')
+                print('Renderer authorization verified; no task claimed',flush=True)
+                return 0
+            args.mode='notifier' if webhook==WEBHOOK_URL else 'poller'
         if args.mode=='register-webhook':
             PollBridge(args.worker,telegram).register_webhook()
             return 0
@@ -382,7 +417,7 @@ def main():
             try:
                 found=client.step()
                 if args.once:return 0
-                if not found:time.sleep(3)
+                if not found:time.sleep(10)
             except (OSError,ValueError,KeyError,urllib.error.URLError):
                 print('Renderer temporarily unavailable; retrying',flush=True)
                 if args.once:return 1

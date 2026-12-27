@@ -545,3 +545,83 @@ test('manual MP4 moves straight to private ready preview without a renderer or r
   const preview=await queue.preview(String(result.jobId));assert.equal(preview.status,200);assert.deepEqual(new Uint8Array(await preview.arrayBuffer()),bytes);
   assert.equal((await queue.claim()).status,204);assert.equal((await read()).rendererOnline,true);
 });
+
+
+test('heartbeat keeps active renderer online and extends only current lease; expired leases are retried',async t=>{
+  const {env,queue,read}=fixture(t,{VIDEO_RENDERER_MODE:'pull',VIDEO_RENDERER_SECRET:'separate-renderer-key-32-chars-or-more'});
+  const req=(path,lease=null,token=env.VIDEO_RENDERER_SECRET)=>worker.fetch(new Request(root+'/internal/video-renderer'+path,{
+    method:'POST',headers:{Authorization:'Bearer '+token,'X-Render-Heartbeat':'v1',...(lease?{'X-Render-Lease':lease}:{})}
+  }),env);
+  await hook(env,1,{caption:'/insert'});
+  const initial=await (await req('/claim')).json();
+  const [before]=queue.sql('SELECT expires from leases WHERE id=1');
+  assert.ok(before.expires-Date.now()<=120000);
+  queue.sql('UPDATE renderer_state SET lastSeen=? WHERE id=1',Date.now()-62000);
+  queue.sql('UPDATE leases SET expires=? WHERE id=1',Date.now()+1000);
+  assert.equal((await read()).rendererOnline,false);
+  assert.equal((await req('/1/heartbeat',initial.lease,'wrong')).status,403);
+  assert.equal((await req('/1/heartbeat','00000000-0000-0000-0000-000000000000')).status,409);
+  assert.equal((await req('/1/heartbeat',initial.lease)).status,204);
+  assert.equal((await read()).rendererOnline,true);
+  const [after]=queue.sql('SELECT expires FROM leases WHERE id=1');
+  assert.ok(after.expires>Date.now()+118000);
+  assert.equal((await req('/claim')).status,204);
+  queue.sql('UPDATE leases SET expires=? WHERE id=1',Date.now()-1);
+  const reclaimed=await (await req('/claim')).json();
+  assert.equal(reclaimed.id,initial.id);assert.notEqual(reclaimed.lease,initial.lease);
+  assert.equal((await req('/1/heartbeat',initial.lease)).status,409);
+  assert.equal((await req('/1/ready',initial.lease)).status,409);
+  assert.equal((await req('/1/retry',reclaimed.lease)).status,204);
+  assert.equal((await req('/claim')).status,204);
+  queue.sql('UPDATE leases SET expires=0 WHERE id=1');
+  const third=await (await req('/claim')).json();assert.equal(third.id,1);
+  assert.equal((await req('/1/ready',third.lease)).status,204);
+});
+
+
+test('direct 21 MiB MOV, real renderer process restart and cached insert/output recovery', {skip:!process.env.VIDEO_E2E_INPUT_DIR}, async t=>{
+  const {createServer}=await import('node:http');
+  const {Readable}=await import('node:stream');
+  const {readFile,mkdtemp,rm}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os');
+  const {spawn}=await import('node:child_process');
+  const {once}=await import('node:events');
+  const {join}=await import('node:path');
+  const {env,queue,read}=fixture(t,{VIDEO_OWNER_IDS:'7',VIDEO_TELEGRAM_MODE:'poll',VIDEO_RENDERER_MODE:'pull',VIDEO_PREVIEW_STORAGE:'sqlite',VIDEO_RENDERER_SECRET:'separate-renderer-key-32-chars-or-more'});
+  delete env.VIDEO_PREVIEWS;
+  const dir=process.env.VIDEO_E2E_INPUT_DIR;
+  const work=await mkdtemp(join(tmpdir(),'zlotun-test-'));t.after(()=>rm(work,{recursive:true,force:true}));
+  const upload=(path,body,raw=false)=>worker.fetch(new Request(root+'/api/marketing/upload'+path,{method:'POST',headers:{'X-App-Request':'digital-goods','X-App-Password':password,'Content-Type':raw?'application/octet-stream':'application/json'},body:raw?body:JSON.stringify(body)}),env);
+  const insert=await readFile(join(dir,'demo-alpha.mov'));
+  // Valid MOV free atom pads synthetic media over Telegram's cloud limit without adding content.
+  const pad=Buffer.alloc(21*1024*1024-insert.length);pad.writeUInt32BE(pad.length,0);pad.write('free',4);
+  const big=Buffer.concat([insert,pad]);
+  const submit=async(name,kind,bytes)=>{
+    const info=await(await upload('/start',{size:bytes.length,name,kind})).json();assert.ok(info.uploadId);
+    for(let i=0;i<Math.ceil(bytes.length/info.chunkSize);i++)assert.equal((await upload('/'+info.uploadId+'/chunk/'+i,bytes.subarray(i*info.chunkSize,(i+1)*info.chunkSize),true)).status,200);
+    const res=await upload('/'+info.uploadId+'/finish',{});assert.equal(res.status,200);return (await res.json()).jobId;
+  };
+  await submit('advert.mov','insert',big);
+  const src=await readFile(join(dir,'demo-source.mp4'));
+  const job=await submit('source.mp4','source',src);
+  let dropped=false,adDownloads=0,sourceDownloads=0;
+  const server=createServer(async(req,res)=>{
+    try{
+      if(req.url.endsWith('/ad-data'))adDownloads++;
+      if(req.url.endsWith('/'+job+'/source-data'))sourceDownloads++;
+      if(req.url.endsWith('/'+job+'/ready')&&!dropped){dropped=true;queue.sql('UPDATE leases SET expires=0 WHERE id=?',job);res.writeHead(409).end();return;}
+      const response=await worker.fetch(new Request(root+req.url,{method:req.method,headers:req.headers,...(req.method==='POST'?{body:Readable.toWeb(req),duplex:'half'}:{})}),env);
+      res.writeHead(response.status,Object.fromEntries(response.headers));if(response.body)Readable.fromWeb(response.body).pipe(res);else res.end();
+    }catch{res.writeHead(500).end();}
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>server.close());
+  const port=server.address().port;
+  const code=`from telegram_poller import PollingRenderer, NoRedirect\nfrom pathlib import Path\nimport urllib.request,os\nc=PollingRenderer.__new__(PollingRenderer)\nc.base='http://127.0.0.1:${port}/internal/video-renderer'\nc.secret='separate-renderer-key-32-chars-or-more'\nc.opener=urllib.request.build_opener(NoRedirect())\nc.work_root=Path(os.environ['VIDEO_WORK_ROOT'])\nassert c.step()`;
+  const run=async()=>{const p=spawn('python',['-c',code],{cwd:'video',stdio:'ignore',env:{...process.env,VIDEO_WORK_ROOT:work}});const [exit]=await once(p,'exit');assert.equal(exit,0);};
+  await run();assert.equal((await read()).insertConfigured,true);
+  await run();assert.equal(dropped,true);assert.equal(adDownloads,1);assert.equal(sourceDownloads,1);
+  await run();assert.equal(adDownloads,1);assert.equal(sourceDownloads,1);
+  const completed=(await read()).jobs.find(x=>x.id===String(job));assert.equal(completed.status,'ready');
+  const output=await worker.fetch(new Request(root+completed.previewUrl,{headers:{'X-App-Request':'digital-goods','X-App-Password':password}}),env);
+  assert.equal(output.status,200);assert.equal(Buffer.from((await output.bytes()).slice(4,8)).toString(),'ftyp');
+});

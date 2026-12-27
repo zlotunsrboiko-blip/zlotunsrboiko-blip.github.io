@@ -162,10 +162,10 @@ export async function videoRenderer(req, env, equalSecret) {
   const path = new URL(req.url).pathname.slice('/internal/video-renderer'.length);
   if (!((path === '/claim' && req.method === 'POST') || (path==='/diagnostics'&&req.method==='GET') ||
     (/^\/\d{1,16}\/(source|ad|source-id|ad-id|source-data|ad-data)$/.test(path) && req.method === 'GET') ||
-    (/^\/\d{1,16}\/(ready|failed|progress|retry)$/.test(path) && req.method === 'POST'))) return denied(404);
-  if (/\/(failed|progress|retry)$/.test(path) && Number(req.headers.get('Content-Length') || 0)>512) return denied(413);
+    (/^\/\d{1,16}\/(ready|failed|progress|retry|heartbeat)$/.test(path) && req.method === 'POST'))) return denied(404);
+  if (/\/(failed|progress|retry|heartbeat)$/.test(path) && Number(req.headers.get('Content-Length') || 0)>512) return denied(413);
   const headers = new Headers();
-  for (const name of ['X-Render-Lease','Content-Type','Content-Length']) {
+  for (const name of ['X-Render-Lease','X-Render-Heartbeat','Content-Type','Content-Length']) {
     const value = req.headers.get(name); if (value) headers.set(name,value);
   }
   const response = await service.fetch(new Request('https://video/renderer'+path, {
