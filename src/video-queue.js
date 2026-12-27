@@ -1,3 +1,4 @@
+import {VideoBuffer} from './video-buffer.js';
 import {owners, pullMode, telegramPollMode, DIRECT_CHUNK} from './marketing.js';
 
 // Workers Free: 1 GB per SQLite DO. Leave 300 MB for previews (up to 100 MB), DB overhead and metadata.
@@ -5,10 +6,10 @@ const DIRECT_QUOTA=700_000_000;
 const UPLOAD_TTL=24*60*60*1000;
 const ERROR_TEXT = Object.freeze({
   unknown_size:'Telegram не указал размер файла. Отправьте видео как MP4 или MOV.',
-  source_size:'Облачный Telegram Bot API (getFile) позволяет скачать не более 20 МБ (20 971 520 байт). Сожмите файл или разделите его; это ограничение Telegram, а не длительности видео.',
+  source_size:'Облачный Telegram Bot API (getFile) позволяет скачать не более 20 МБ (20 971 520 байт). Загрузите оригинал напрямую в разделе «Реклама». Ограничение относится к размеру, а не длительности.',
   format:'Формат не поддерживается. Нужен MP4 или MOV.',
   invalid_file:'Telegram передал некорректный файл. Пришлите его повторно.',
-  missing_insert:'Нет проверенной рекламной вставки. Отправьте MP4/MOV с подписью /insert.',
+  missing_insert:'Нет проверенной рекламной вставки. Отправьте /insert и затем один MOV или MP4. Большой файл загрузите через «Рекламу».',
   invalid_source:'Видео повреждено, нет видеопотока или формат/разрешение превышают возможности текущего рендерера (до 8,85 млн пикселей/кадр).',
   invalid_insert:'Вставка повреждена, нет видеопотока или формат/разрешение превышают возможности текущего рендерера (до 8,85 млн пикселей/кадр).',
   output_size:'Результат не помещается в лимит 30 МБ. Сожмите исходник или уменьшите разрешение.',
@@ -112,6 +113,7 @@ export class VideoQueue {
     this.sql('CREATE TABLE IF NOT EXISTS render_stages (id INTEGER PRIMARY KEY, stage TEXT NOT NULL, updatedAt INTEGER NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS direct_uploads (uploadId TEXT PRIMARY KEY, owner TEXT NOT NULL, size INTEGER NOT NULL, received INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, touchedAt INTEGER NOT NULL, jobId INTEGER NOT NULL UNIQUE)');
     this.sql('CREATE TABLE IF NOT EXISTS direct_chunks (uploadId TEXT NOT NULL, idx INTEGER NOT NULL, digest TEXT NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(uploadId,idx))');
+    this.buffer=new VideoBuffer(this);
     if (pullMode(env) && env.VIDEO_PREVIEW_STORAGE === 'sqlite') this.sqlitePreviews=new SQLitePreviewBucket(this.sql);
   }
 
@@ -291,10 +293,10 @@ export class VideoQueue {
       return this.reply(owner,'Пришлите MP4/MOV или альбом. Облачный API Telegram допускает скачивание до 20 МБ на файл; фиксированного ограничения длительности нет. «Заменить рекламу» или /insert — следующий файл станет рекламной вставкой. /status — прогресс, /cancel — отменить замену или последнюю пачку, /cancel all — отмена всех незавершённых, /cancel <ID> — конкретный ролик.',true);
     if(command==='/insert'){
       this.sql('INSERT OR REPLACE INTO insert_mode VALUES(?,?)',owner,Date.now()+30*60*1000);
-      return this.reply(owner,'Готов к принятию рекламной вставки (30 минут). Пришлите один MP4/MOV любой длительности (до 20 МБ по лимиту облачного API Telegram), подпись не нужна. Обычная пересылка из галереи подходит. /cancel — выйти из режима.',true);
+      return this.reply(owner,'Готов к принятию рекламной вставки (30 минут). Пришлите один MP4/MOV любой длительности (до 20 МБ по лимиту облачного API Telegram), подпись не нужна. Чтобы сохранить прозрачность MOV, отправьте его как файл без сжатия. Для больших файлов используйте «Реклама» в кабинете. /cancel — выйти из режима.',true);
     }
     if (command==='/status') {
-      const rows=[...this.sql('SELECT * FROM clips WHERE owner=? ORDER BY createdAt DESC,id DESC LIMIT 10',owner)];
+      const rows=[...this.sql("SELECT * FROM clips WHERE owner=? AND status!='deleted' ORDER BY createdAt DESC,id DESC LIMIT 10",owner)];
       const armed=this.insertMode(owner)?'Ожидаю новую рекламную вставку без подписи.\n':'';
       if (!rows.length) return this.reply(owner,armed+'Очередь пуста.');
       return this.reply(owner,armed+'Последние видео (ID):\n'+rows.map(j=>'#'+j.id+' '+j.name+': '+this.label(j)+(j.error?' — '+errorText(j.error):'')).join('\n'));
@@ -315,6 +317,7 @@ export class VideoQueue {
         ? this.sql("UPDATE clips SET status='cancelled',file=NULL WHERE owner=? AND groupKey=? AND status IN ('queued','processing')",owner,last.groupKey)
         : this.sql("UPDATE clips SET status='cancelled',file=NULL WHERE owner=? AND id=? AND status IN ('queued','processing')",owner,last.id) : {rowsWritten:0};
     }
+    this.sql("DELETE FROM video_buffer_jobs WHERE jobId IN (SELECT id FROM clips WHERE owner=? AND status='cancelled')",owner);
     this.cleanupDirect();
     return this.reply(owner,affected.rowsWritten?'Отменено: '+affected.rowsWritten+'. Уже готовые ролики остались в «Рекламе».':'Нет незавершённых роликов для отмены.');
   }
@@ -338,6 +341,8 @@ export class VideoQueue {
     const progress=status==='ready'?100:j.progress||0;
     const result=this.sql("UPDATE clips SET status=?,progress=?,error=?,file=NULL WHERE id=? AND status IN ('queued','processing')",status,progress,code,j.id);
     if (!result.rowsWritten) return;
+    if(status==='ready'&&!j.isInsert)await this.buffer.wake(j.id);
+    else this.buffer.forget(j.id);
     this.cleanupDirect();
     let message='#'+j.id+' '+j.name+': '+this.label({...j,status,progress});
     if (code) message+=' — '+errorText(code);
@@ -481,6 +486,7 @@ export class VideoQueue {
     if(job.status==='deleted')return Response.json({deleted:true});
     if(job.status==='processing'&&!pullMode(this.env))return fail(409,'Дождитесь завершения обработки.');
     if(job.status==='ready'){
+      this.buffer.forget(id);
       const key=[...this.sql('SELECT previewKey FROM leases WHERE id=?',id)][0]?.previewKey||this.key(id);
       await this.previewBucket.delete(key);
     }
@@ -488,6 +494,7 @@ export class VideoQueue {
     this.sql("UPDATE clips SET status='deleted',file=NULL WHERE id=? AND owner=?",id,job.owner);
     this.sql('DELETE FROM leases WHERE id=?',id);
     this.sql('DELETE FROM render_stages WHERE id=?',id);
+    this.buffer.forget(id);
     this.cleanupDirect();
     return Response.json({deleted:true,...(this.directAvailable()?{quota:this.directQuota()}:{})});
   }
@@ -496,6 +503,7 @@ export class VideoQueue {
     const path = new URL(req.url).pathname;
     const remove=/^\/jobs\/(\d{1,16})\/delete$/.exec(path);
     if(remove)return req.method==='POST'?this.deleteJob(remove[1]):new Response(null,{status:405});
+    if(path.startsWith('/buffer/'))return this.buffer.route(req,path);
     if(path.startsWith('/upload/'))return this.directUpload(req,path.slice(7));
     if (path.startsWith('/renderer/')) return pullMode(this.env) ? this.renderer(req,path.slice(9)) : new Response(null,{status:404});
     if (path.startsWith('/poll/')) return this.poll(req,path.slice(5));
@@ -504,20 +512,24 @@ export class VideoQueue {
       const ids=this.ownerIds();
       if (!ids.length) return Response.json({connected:false,canPair:true,insertConfigured:false,jobs:[],...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
       const slots=ids.map(()=>'?').join(',');
-      const rows = this.sql(`SELECT id,name,createdAt,status,progress,error,isInsert FROM clips WHERE owner IN (${slots})
-        AND status!='deleted' AND NOT (isInsert AND status='ready') ORDER BY createdAt DESC,id DESC LIMIT 50`, ...ids);
-      const jobs = [...rows].map(({id,error,isInsert,...job}) => job.status==='ready'
-        ? {...job,id:String(id),previewUrl:'/api/marketing/preview/'+id} : {...job,id:String(id),...(isInsert?{isInsert:true}:{}),...(error?{error:errorText(error)}:{})});
+      const rows = this.sql(`SELECT c.id,c.name,c.createdAt,c.status,c.progress,c.error,c.isInsert,
+          s.stage,s.updatedAt AS stageUpdatedAt FROM clips c LEFT JOIN render_stages s ON s.id=c.id
+          WHERE c.owner IN (${slots}) AND c.status!='deleted' AND NOT (c.isInsert AND c.status='ready')
+          ORDER BY c.createdAt DESC,c.id DESC LIMIT 50`,...ids);
+      const jobs = [...rows].map(({id,error,isInsert,stage,stageUpdatedAt,...job}) => job.status==='ready'
+        ? {...job,id:String(id),previewUrl:'/api/marketing/preview/'+id} : {...job,id:String(id),...(stage?{stage,stageUpdatedAt}:{}),...(isInsert?{isInsert:true}:{}),...(error?{error:errorText(error)}:{})});
       const insert=[...this.sql(`SELECT COALESCE(u.name,c.name,'Рекламная вставка') AS name,u.size AS size FROM inserts i LEFT JOIN direct_uploads u ON i.file='upload:'||u.uploadId AND u.owner=i.owner LEFT JOIN clips c ON c.owner=i.owner AND c.message=i.message AND c.isInsert=1 WHERE i.owner IN (${slots}) LIMIT 1`,...ids)][0];
       const insertConfigured=!!insert;
       const directUpload=this.directAvailable();if(directUpload)this.cleanupDirect();
-      return Response.json({connected:true,canPair:false,rendererOnline:Date.now()-Number([...this.sql('SELECT lastSeen FROM renderer_state WHERE id=1')][0]?.lastSeen||0)<60000,insertConfigured,insert:insert||null,jobs,directUpload,...(directUpload?{quota:this.directQuota()}:{}),...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
+      const previewQuota=this.sqlitePreviews?{capacity:100000000,maxFileSize:30000000,
+        available:Math.max(0,100000000-[...this.sql('SELECT COALESCE(SUM(size),0) AS size FROM preview_objects')][0].size)}:null;
+      return Response.json({connected:true,canPair:false,automation:this.buffer.info(),previewQuota,rendererOnline:Date.now()-Number([...this.sql('SELECT lastSeen FROM renderer_state WHERE id=1')][0]?.lastSeen||0)<60000,insertConfigured,insert:insert||null,jobs,directUpload,...(directUpload?{quota:this.directQuota()}:{}),...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
     }
     if (req.method!=='POST') return new Response(null,{status:405});
     if (path==='/pair') return this.pair();
     if (path==='/command') return this.command(await req.json());
     if (path!=='/enqueue') return new Response(null,{status:404});
-    const {id,owner,message,name,file,insert:captionInsert,group,error} = await req.json();
+    const {id,owner,message,name,file,insert:captionInsert,group,error,sentAt,sourceKey} = await req.json();
     if (!this.ownerIds().includes(owner) || [...this.sql('SELECT 1 FROM commands WHERE id=?',id)].length) return ignored();
     const armed=this.insertMode(owner), insert=captionInsert||armed;
     if (armed && group && !captionInsert) {
@@ -528,6 +540,7 @@ export class VideoQueue {
     const groupKey=insert?'s:'+id:group?'g:'+group:'s:'+id;
     const result = this.sql(`INSERT OR IGNORE INTO clips (id,owner,message,name,createdAt,file,isInsert,status,groupKey,progress,error) VALUES(?,?,?,?,?,?,?,?,?,0,?)`,
       id,owner,message,insert ? 'Вставка · ' + name : name,new Date().toISOString(),file,Number(insert),error?'failed':'queued',groupKey,error);
+    const auto=!!result.rowsWritten&&!error&&!insert&&this.buffer.register(id,owner,sentAt,sourceKey);
     // Wake a pending job even if the previous webhook stopped just before setAlarm.
     if (!pullMode(this.env) && this.pending()) await this.ctx.storage.setAlarm(Date.now());
     if (!result.rowsWritten) return ignored();
@@ -535,7 +548,9 @@ export class VideoQueue {
     const j={id,owner,name,groupKey};
     return this.reply(owner,(error?'#'+id+' '+name+': ошибка — '+errorText(error)+(armed?' Режим замены включён: пришлите один файл повторно.':'')
       : insert?'Вставка принята · 0%. После успешной проверки она заменит рекламу. Следующее видео — обычный ролик.':group?'#'+id+' '+name+': принято в пачку.'
-      :'#'+id+' '+name+': видео принято · 0%. Скоро будет готово. Статус и результат — в разделе «Реклама».')+this.summary(j));
+      :'#'+id+' '+name+': видео принято · 0%. Статус и результат — в разделе «Реклама».')+
+      (auto?.duplicate?' Этот файл уже получен в задании #'+auto.duplicate+'. Смонтирую снова без повторной автоотправки.':
+        auto?.accepted?' После монтажа ролик уйдёт в Buffer на три канала. До готовности отменить — /cancel '+id+'.':'')+this.summary(j));
   }
 
   pending() {
@@ -574,7 +589,7 @@ export class VideoQueue {
   }
 
   async alarm() {
-    if (pullMode(this.env)) return;
+    if (pullMode(this.env)) return this.buffer.alarm();
     const job = this.pending();
     if (!job) return;
     this.sql("UPDATE clips SET status='processing',progress=MAX(progress,10) WHERE id=?",job.id);

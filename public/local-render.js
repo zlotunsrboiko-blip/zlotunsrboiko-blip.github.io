@@ -10,14 +10,14 @@ let ff=null,runId=0,outURL,abort,wasmBytes,stored=null,storageReady=false;
 const choice=$('advert-choice'),picker=$('advert-picker'),remember=$('remember-ad'),forget=$('forget-ad'),storageInfo=$('ad-storage');
 const chosenAdvert=()=>choice.value==='saved'?stored?.file:advert.files[0];
 function message(text,p,error=false){status.textContent=text;status.classList.toggle('error',error);if(p!=null)progress.value=p;}
-function update(){const src=source.files[0],ad=chosenAdvert();$('source-meta').textContent=src?src.name+' · '+MB(src.size):'MP4 или MOV';$('advert-meta').textContent=ad?ad.name+' · '+MB(ad.size):'Выберите рекламную вставку';choice.options[0].disabled=!stored;picker.hidden=choice.value==='saved';remember.parentElement.hidden=choice.value==='saved';forget.hidden=!stored;choice.disabled=!!ff||!storageReady;forget.disabled=!!ff;start.disabled=!!ff||!storageReady||!src||!ad;}
+function update(){const src=source.files[0],ad=chosenAdvert();$('source-meta').textContent=src?src.name+' · '+MB(src.size):'MP4 или MOV';$('advert-meta').textContent=ad?ad.name+' · '+MB(ad.size):'Выберите рекламную вставку';choice.options[0].disabled=!stored;picker.hidden=choice.value==='saved';remember.parentElement.hidden=choice.value==='saved';forget.hidden=!stored;choice.disabled=!!ff||!storageReady;forget.disabled=!!ff;start.disabled=!!ff||!storageReady||!src||!ad;if(!ff&&result.hidden&&progress.value===0&&!status.classList.contains('error')&&status.textContent!=='Сборка остановлена.')status.textContent=src&&ad?'Можно начинать сборку.':ad?'Выберите основной ролик.':src?'Выберите рекламную вставку.':'Выберите основной ролик и рекламную вставку.';}
 source.addEventListener('change',update);advert.addEventListener('change',update);choice.addEventListener('change',update);
-forget.addEventListener('click',async()=>{if(ff)return;try{await forgetAdvert();stored=null;choice.value='file';storageInfo.textContent='Сохранённая вставка удалена с устройства.';update();}catch{storageInfo.textContent='Не удалось удалить локальную копию.';}});
+forget.addEventListener('click',async()=>{if(ff||!stored||!confirm("Удалить копию «"+stored.file.name+"» только из этого браузера? Вставка на сервере останется."))return;try{await forgetAdvert();stored=null;choice.value='file';storageInfo.textContent='Сохранённая вставка удалена с устройства.';update();}catch{storageInfo.textContent='Не удалось удалить локальную копию.';}});
 async function initAdvert(){try{stored=await savedAdvert();choice.value=stored?'saved':'file';storageInfo.textContent=stored?(stored.origin==='upload'?'Последняя загруженная вставка на этом устройстве. Серверный статус не влияет на ручную сборку.':'Сохранено только в этом браузере.'):'Первый раз выберите нужную вставку; дальше она будет подставляться автоматически.';}catch{choice.value='file';storageInfo.textContent='Локальное хранилище недоступно; можно указать файл вручную.';}finally{storageReady=true;update();}}
 function stop(){if(!ff)return;runId++;abort?.abort();ff.terminate();ff=null;cancel.disabled=true;source.disabled=advert.disabled=$('resolution').disabled=remember.disabled=false;message('Сборка остановлена.',0);update();}
 cancel.addEventListener('click',stop);
 async function getWasm(signal){
- if(!wasmBytes){const r=await fetch(wasmCDN,{credentials:'omit',signal});if(!r.ok)throw Error('Не удалось скачать модуль обработки. Проверь интернет и повтори.');
+ if(!wasmBytes){const r=await fetch(wasmCDN,{credentials:'omit',signal});if(!r.ok)throw Error('Не удалось скачать модуль обработки. Проверьте интернет и повторите.');
  const b=await r.arrayBuffer(),sum=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b)),v=>v.toString(16).padStart(2,'0')).join('');if(sum!==wasmSHA)throw Error('Не прошла проверка целостности модуля FFmpeg.');wasmBytes=b;}
  return URL.createObjectURL(new Blob([wasmBytes],{type:'application/wasm'}));
 }
@@ -25,13 +25,13 @@ function safeFile(f,name){return new File([f],name,{type:f.type});}
 const duration=meta=>Number(meta?.format?.duration);
 async function inspect(engine,path,out){
  const code=await engine.ffprobe(['-v','error','-show_entries','format=duration:stream=codec_type,width,height','-of','json','-o',out,path]);
- if(code!==0)throw Error('Файл не удалось прочитать. Проверь формат MP4/MOV.');
+ if(code!==0)throw Error('Файл не удалось прочитать. Проверьте формат MP4/MOV.');
  const meta=JSON.parse(await engine.readFile(out,'utf8')),v=meta.streams?.find(s=>s.codec_type==='video');
  if(!v||!(v.width*v.height<=4096*2160)||!Number.isFinite(duration(meta))||duration(meta)<=0)throw Error('Файл не является поддерживаемым видео.');
  return meta;
 }
 const fmt=n=>n.toFixed(5);
-async function encode(engine,args){if(await engine.exec(['-hide_banner','-loglevel','error','-y',...args])!==0)throw Error('Ошибка кодирования видео. Попробуй меньшее разрешение или проверь исходники.');}
+async function encode(engine,args){if(await engine.exec(['-hide_banner','-loglevel','error','-y',...args])!==0)throw Error('Ошибка кодирования видео. Попробуйте меньшее разрешение или проверьте исходники.');}
 async function compose(engine,src,ad,w){
  const sh=Math.round(w*16/9/2)*2, aw=Math.round(w*570/720/2)*2, ah=Math.round(sh*890/1280/2)*2;
  const norm=`scale=${w}:${sh}:force_original_aspect_ratio=decrease,pad=${w}:${sh}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30`;
@@ -53,7 +53,7 @@ async function compose(engine,src,ad,w){
  message('Готовим вторую половину…',68);await encodePart(src,s,split,len-split,'last.mp4');
  message('Сохраняем итоговый MP4…',90);await engine.writeFile('list.txt',new TextEncoder().encode("file 'first.mp4'\nfile 'middle.mp4'\nfile 'last.mp4'\n"));
  await encode(engine,['-f','concat','-safe','0','-i','list.txt','-c','copy','-movflags','+faststart','out.mp4']);
- const checked=await inspect(engine,'out.mp4','out.json');if(Math.abs(duration(checked)-(len+adLen))>0.5)throw Error('Итоговая длительность не совпала. Попробуй повторить сборку.');
+ const checked=await inspect(engine,'out.mp4','out.json');if(Math.abs(duration(checked)-(len+adLen))>0.5)throw Error('Итоговая длительность не совпала. Попробуйте повторить сборку.');
  return {bytes:await engine.readFile('out.mp4'),duration:duration(checked)};
 }
 start.addEventListener('click',async()=>{

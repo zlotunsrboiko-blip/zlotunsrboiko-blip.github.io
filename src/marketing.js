@@ -34,6 +34,12 @@ export async function marketingPair(env) {
   return service.fetch('https://video/pair', {method:'POST'});
 }
 
+export async function marketingBuffer(env,path,input) {
+  const service=queue(env);
+  if(!service)return Response.json({error:'Видеокабинет недоступен.'},{status:503});
+  return service.fetch('https://video/buffer/'+path,input===undefined?{method:'GET'}:{method:'POST',body:JSON.stringify(input)});
+}
+
 export async function marketingDelete(env,id) {
   const service=queue(env);
   if(!service)return Response.json({error:'Видеокабинет недоступен.'},{status:503});
@@ -144,8 +150,13 @@ async function forwardUpdate(service,update) {
         /\.(mov|mp4)$/i.test(file.file_name || ''))) error = 'format';
   else if (!/^[\w-]{1,512}$/.test(file.file_id || '')) error = 'invalid_file';
   const group = !insert && /^\d{1,32}$/.test(msg.media_group_id || '') ? String(msg.media_group_id) : null;
+  // file_unique_id is stable across Telegram deliveries. Never persist or expose the raw reference.
+  const sourceKey=!error&&!insert&&/^[\w-]{1,512}$/.test(file.file_unique_id||'')
+    ? Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(file.file_unique_id))),
+      n=>n.toString(16).padStart(2,'0')).join('') : null;
   return service.fetch('https://video/enqueue', {method:'POST', body:JSON.stringify({
     id:update.update_id, owner:String(owner), message:msg.message_id,
+    sentAt:Number.isSafeInteger(msg.date)?msg.date*1000:null,sourceKey,
     name:String(file.file_name || 'Видео ' + msg.message_id).replace(/[\x00-\x1f\x7f]/g,' ').slice(0,100),
     file:error?null:file.file_id, insert, group, error,
   })});

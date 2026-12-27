@@ -1,5 +1,5 @@
-import {BufferError,bufferChannels,bufferSubmit} from './buffer.js';
-import {marketingStatus, marketingPreview, marketingPair, marketingDirectUpload, marketingDelete} from './marketing.js';
+import {BufferError,bufferChannels} from './buffer.js';
+import {marketingStatus, marketingPreview, marketingPair, marketingDirectUpload, marketingDelete, marketingBuffer} from './marketing.js';
 import {Inventory, StoreError} from './inventory.js';
 import {SupplierError,supplierAccount,supplierProducts} from './supplier.js';
 import {roboticAccount,roboticProducts} from './roboticvn.js';
@@ -114,11 +114,16 @@ export async function handleApi(req, env, fetcher = fetch) {
     }
     if (route === '/api/marketing/buffer/channels' && req.method === 'GET') {
       if (!(env.APP_PASSWORD?.length>=16)) throw new ApiError('Buffer недоступен.',503);
-      return json(await bufferChannels(env,fetcher));
+      const {configured,channels}=await bufferChannels(env,fetcher);
+      return json({configured,channels:channels.map(({organizationId,...channel})=>channel)});
     }
-    if (route === '/api/marketing/buffer/submit' && req.method === 'POST') {
+    const bufferHistory=/^\/api\/marketing\/buffer\/history\/(\d{1,16})$/.exec(route);
+    if ((bufferHistory&&req.method==='GET')||
+        (req.method==='POST'&&['/api/marketing/buffer/submit','/api/marketing/automation'].includes(route))) {
       if (!(env.APP_PASSWORD?.length>=16)) throw new ApiError('Buffer недоступен.',503);
-      return json(await bufferSubmit(await body(req),env,fetcher));
+      const path=bufferHistory?'history/'+bufferHistory[1]:route.endsWith('/automation')?'automation':'submit';
+      const response=await marketingBuffer(env,path,bufferHistory?undefined:await body(req));
+      return new Response(response.body,{status:response.status,headers:{...securityHeaders,'Content-Type':'application/json; charset=utf-8'}});
     }
     const preview = /^\/api\/marketing\/preview\/(\d{1,16})$/.exec(route);
     if (preview && req.method === 'GET') {

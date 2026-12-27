@@ -57,6 +57,306 @@ function fixture(t,extra={}) {
   },async read(){return (await status(env)).json();}};
 }
 
+
+function bufferFixture(queue,env){
+  env.VIDEO_OWNER_IDS='7';
+  env.BUFFER_API_KEY='fixture-only';
+  const channels=[
+    {id:'ig',name:'zlotun_ae',service:'instagram'},
+    {id:'tt',name:'@z_l_o_t_u_n',service:'tiktok',metadata:{defaultToReminders:true}},
+    {id:'yt',name:'@channel',displayName:'Трезвый, но пьяный',service:'youtube'},
+    {id:'other',name:'other',service:'instagram'}
+  ];
+  const created=[],uploads=[];
+  const data=value=>Response.json({data:value});
+  const response={channels,created,uploads,
+    post(input){return data({createPost:{post:{id:'post-'+input.channelId,channelId:input.channelId,
+      schedulingType:input.schedulingType,status:input.saveToDraft?'draft':'scheduled',dueAt:'2027-01-02T03:04:05Z'}}});},
+    get(){return data({post:null});},
+    fetcher:async(url,request)=>{
+      assert.equal(request.headers.Authorization,'Bearer fixture-only');
+      if(url==='https://uploads.buffer.com/uploads'){
+        uploads.push(new Uint8Array(request.body));
+        return Response.json({status:'ready',id:'file'});
+      }
+      assert.equal(url,'https://api.buffer.com');
+      const {query,variables}=JSON.parse(request.body);
+      if(query.includes('account'))return data({account:{organizations:[{id:'one'}]}});
+      if(query.includes('channels')){
+        assert.match(query,/TiktokMetadata \{ defaultToReminders \}/);
+        return data({channels});
+      }
+      if(query.includes('createPost')){
+        created.push(variables.input);
+        return response.post(variables.input);
+      }
+      if(query.includes('ReadPost'))return response.get(variables.input);
+      throw new Error('Unmocked request');
+    },
+    api:(path,body,pass=password)=>worker.fetch(new Request(root+'/api/marketing/'+path,{
+      method:body?'POST':'GET',headers:{'X-App-Request':'digital-goods','X-App-Password':pass,'Content-Type':'application/json'},
+      ...(body?{body:JSON.stringify(body)}:{})
+    }),env)
+  };
+  queue.buffer.fetcher=response.fetcher;
+  response.enable=async()=>{
+    const res=await response.api('automation',{enabled:true,confirmed:true});
+    assert.equal(res.status,200);
+    return (await res.json()).automation;
+  };
+  return response;
+}
+const telegramDate=()=>Math.floor(Date.now()/1000)+1;
+const pullEnv={VIDEO_RENDERER_MODE:'pull',VIDEO_PREVIEW_STORAGE:'sqlite',VIDEO_RENDERER_SECRET:'separate-renderer-key-32-chars-or-more'};
+async function bufferReady(t,enable=true){
+  const f=fixture(t,pullEnv);
+  const {queue,env}=f;
+  const mock=bufferFixture(queue,env);
+  if(enable)await mock.enable();
+  await hook(env,101,{caption:'/insert',date:telegramDate()});
+  await hook(env,102,{date:telegramDate()});
+  for(const id of [101,102]){
+    const claim=await(await queue.claim(true)).json();
+    assert.equal(claim.id,id);
+    const path='/'+id+'/ready';
+    const req=new Request(root+path,{method:'POST',headers:{'X-Render-Lease':claim.lease,'Content-Type':'video/mp4','Content-Length':'3'},body:'mp4'});
+    assert.equal((await queue.renderer(req,path)).status,204);
+  }
+  return {...f,mock};
+}
+
+test('automation requires admin, explicit confirmation and unambiguous owner/channel identity',async t=>{
+  const {env,queue,read}=fixture(t,pullEnv);
+  const mock=bufferFixture(queue,env);
+  const enable={enabled:true,confirmed:true};
+  assert.equal((await read()).automation.enabled,false);
+  assert.equal((await mock.api('automation',enable,'wrong')).status,401);
+  assert.equal((await mock.api('buffer/history/1',undefined,'bad')).status,401);
+  assert.equal((await mock.api('automation',{enabled:true})).status,400);
+  env.VIDEO_OWNER_IDS='7,8';
+  assert.equal((await mock.api('automation',enable)).status,409);
+  env.VIDEO_OWNER_IDS='7';
+  mock.channels.push({...mock.channels[0],id:'other-ig'});
+  assert.equal((await mock.api('automation',enable)).status,409);
+  mock.channels.pop();
+  mock.channels[1].isQueuePaused=true;
+  assert.equal((await mock.api('automation',enable)).status,409);
+  mock.channels[1].isQueuePaused=false;
+  const current=await mock.enable();
+  assert.equal((await mock.enable()).since,current.since);
+  assert.deepEqual(current.channels.map(c=>c.id),['ig','tt','yt']);
+  assert.equal(JSON.stringify(await read()).includes(env.BUFFER_API_KEY),false);
+  assert.equal(mock.created.length,0);
+});
+test('cutoff excludes prior, stale, invalid, replayed and non-owner updates, inserts and cancelled clips',async t=>{
+  const {env,queue}=fixture(t,pullEnv);
+  const mock=bufferFixture(queue,env);
+  await hook(env,1,{date:telegramDate()});
+  const enabled=await mock.enable();
+  const date=telegramDate();
+  await hook(env,1,{date});
+  await hook(env,2,{date:Math.floor(Date.parse(enabled.since)/1000)});
+  await hook(env,3,{date:date+900});
+  await hook(env,4,{date,from:{id:8},chat:{id:8,type:'private'}});
+  await hook(env,5,{date,caption:'/insert'});
+  await hook(env,6,{date,text:'/insert'});
+  await hook(env,7,{date});
+  await hook(env,8,{date,video:{file_id:'bad',file_size:99999999}});
+  await hook(env,9,{date});
+  await hook(env,10,{text:'/cancel 9'});
+  await hook(env,11,{});
+  await hook(env,12,{date});
+  assert.deepEqual([...queue.sql('SELECT jobId FROM video_buffer_jobs')].map(j=>j.jobId),[12]);
+  await mock.api('automation',{enabled:false,confirmed:true});
+  await mock.enable();
+  await hook(env,12,{date});
+  assert.equal(queue.buffer.hasJob(12),false);
+  await queue.alarm();
+  assert.equal(mock.created.length,0);
+});
+test('new Telegram media survives restart, one explicit rejection retries only that channel, timeout stays locked',async t=>{
+  const {queue,env,mock}=await bufferReady(t);
+  const {post}=mock;
+  let attempts=0;
+  mock.post=input=>{
+    if(input.channelId==='tt'&&attempts++===0)return Response.json({data:{createPost:{message:'Refused'}}});
+    if(input.channelId==='yt')throw Error('timeout');
+    return post(input);
+  };
+  // Recreate the object using the very same SQLite storage before its alarm runs.
+  const recovered=new VideoQueue(queue.ctx,env);
+  recovered.buffer.fetcher=mock.fetcher;recovered.telegram=queue.telegram;
+  assert.equal(recovered.buffer.hasJob(101),false);
+  await recovered.alarm();
+  assert.deepEqual(mock.created.map(p=>p.channelId),['ig','tt','yt']);
+  assert.equal(mock.uploads.length,1);
+  assert.equal(mock.created[2].metadata.youtube.title,'229212070909640704');
+  assert.equal(mock.created[1].metadata.tiktok.isBrandOrganic,true);
+  for(const p of mock.created){
+    assert.equal(p.mode,'shareNow');assert.equal(p.schedulingType,'automatic');
+    assert.equal(p.text,'Артикул Яндекс Маркета: 229212070909640704');
+    assert.equal(p.saveToDraft,false);
+  }
+  assert.equal(recovered.buffer.result(102,'yt').state,'uncertain');
+  await recovered.alarm();
+  assert.equal(mock.created.length,3);
+  recovered.sql('UPDATE video_buffer_jobs SET nextAt=0 WHERE jobId=102');
+  await recovered.alarm(); await recovered.alarm();
+  assert.deepEqual(mock.created.map(p=>p.channelId),['ig','tt','yt','tt']);
+  assert.equal(recovered.buffer.delivering(102),false);
+  const history=await(await mock.api('buffer/history/102')).json();
+  assert.equal(history.results.length,3);
+  assert.equal(history.results.find(r=>r.channelId==='tt').state,'scheduled');
+  const manual={jobId:'102',mode:'queue',channelIds:['ig','tt','yt'],text:'test',title:'Title',confirmed:true};
+  const duplicate=await(await mock.api('buffer/submit',manual)).json();
+  assert.ok(duplicate.results.every(r=>r.duplicate));
+  assert.equal(mock.created.length,4);
+});
+test('manual draft and reminder persist, sent without permalink is not proof, real channel URL refreshes by post ID',async t=>{
+  const {queue,mock,read}=await bufferReady(t,false);
+  const draft={jobId:'102',mode:'draft',channelIds:['ig'],text:'test',confirmed:true};
+  assert.equal((await mock.api('buffer/submit',{...draft,mode:'now'})).status,400);
+  const parallel=await Promise.all([mock.api('buffer/submit',draft),mock.api('buffer/submit',draft)]);
+  assert.equal(parallel[0].status,200);assert.equal(parallel[1].status,200);
+  assert.equal(mock.created.length,1);
+  const r=queue.buffer.result(102,'ig');
+  assert.equal(r.state,'draft');assert.equal(r.postId,'post-ig');
+  const reminder={...draft,channelIds:['tt'],mode:'queue'};
+  assert.equal((await mock.api('buffer/submit',reminder)).status,200);
+  assert.equal(mock.created[1].schedulingType,'notification');
+  for(const c of ['ig','tt'])queue.buffer.save(102,{...queue.buffer.result(102,c),updatedAt:'2025-01-01T00:00:00Z'});
+  mock.get=({id})=>Response.json({data:{post:{id,channelId:id.slice(5),status:'sent',
+    schedulingType:id==='post-tt'?'notification':'automatic',sentAt:'2026-01-01T00:00:00Z',
+    externalLink:id==='post-ig'?'https://www.instagram.com/reel/demo/':'https://tiktok.com.invalid/@test/video/12345'}}});
+  const history=await(await mock.api('buffer/history/102')).json();
+  const ig=history.results.find(r=>r.channelId==='ig'),tt=history.results.find(r=>r.channelId==='tt');
+  assert.equal(ig.state,'published');assert.equal(ig.publishedUrl,'https://www.instagram.com/reel/demo/');
+  assert.equal(ig.publishedAt,'2026-01-01T00:00:00Z');
+  assert.equal(tt.state,'reminder');assert.equal(tt.publishedUrl,null);assert.equal(tt.publishedAt,null);
+  assert.equal((await read()).previewQuota.available,99999997);
+  assert.equal(mock.created.length,2);
+});
+test('disable at upload time, removed clip or changed channel identity prevents mutations',async t=>{
+  const {queue,mock}=await bufferReady(t);
+  const original=queue.buffer.fetcher;
+  queue.buffer.fetcher=async(url,o)=>{
+    if(url.endsWith('/uploads'))await mock.api('automation',{enabled:false,confirmed:true});
+    return original(url,o);
+  };
+  await queue.alarm();
+  assert.equal(mock.created.length,0);
+  const second=await bufferReady(t);
+  second.mock.channels[1].id='changed';
+  await second.queue.alarm();
+  assert.deepEqual(second.mock.created.map(p=>p.channelId),['ig','yt']);
+  assert.equal(second.queue.buffer.result(102,'tt').state,'failed');
+  const third=await bufferReady(t);
+  await third.queue.deleteJob('102');await third.queue.alarm();
+  assert.equal(third.mock.created.length,0);
+});
+
+
+test('auto receipt polling stops after three checks and never recreates a post or treats a notification as published',async t=>{
+  const {queue,mock,sent}=await bufferReady(t);
+  const checks=[];
+  mock.get=({id})=>{
+    checks.push(id);
+    return Response.json({data:{post:{id,channelId:id.slice(5),status:'sent',
+      sentAt:'2026-01-01T00:00:00Z',schedulingType:id==='post-tt'?'notification':'automatic',
+      externalLink:id==='post-ig'?'https://www.instagram.com/reel/demo/':null}}});
+  };
+  await queue.alarm();
+  assert.equal(queue.buffer.delivering(102),false);
+  assert.equal(queue.buffer.hasJob(102),true);
+  for(let n=0;n<5;n++){
+    queue.sql('UPDATE video_buffer_jobs SET nextAt=0 WHERE jobId=102');
+    await queue.alarm();
+  }
+  assert.deepEqual(checks,['post-ig','post-tt','post-yt','post-yt','post-yt']);
+  assert.equal(mock.created.length,3);assert.equal(mock.uploads.length,1);
+  assert.equal(queue.buffer.hasJob(102),false);
+  const report=sent.at(-1).payload.text;
+  assert.match(report,/опубликовано https:\/\/www.instagram.com\/reel\/demo/);
+  assert.match(report,/требуется ручная публикация/);
+  assert.match(report,/публикация не подтверждена/);
+  assert.equal(JSON.stringify(queue.buffer.info()).includes('organizationId'),false);
+});
+test('one alarm preserves earlier work and survives deletion of a clip while awaiting an upload',async t=>{
+  const {queue,mock,env}=await bufferReady(t);
+  const storage=queue.ctx.storage;
+  let alarmAt=Date.now()+25;
+  storage.getAlarm=async()=>alarmAt;
+  storage.setAlarm=async time=>alarmAt=time;
+  const earliest=alarmAt;
+  await queue.buffer.schedule();assert.equal(alarmAt,earliest);
+  await hook(env,103,{date:telegramDate()});
+  const claim=await(await queue.claim(true)).json();
+  assert.equal(claim.id,103);
+  const req=new Request(root+'/103/ready',{method:'POST',headers:{'X-Render-Lease':claim.lease,'Content-Type':'video/mp4','Content-Length':'3'},body:'mp4'});
+  assert.equal((await queue.renderer(req,'/103/ready')).status,204);
+  assert.equal(alarmAt,earliest);
+  alarmAt=null;
+  queue.buffer.fetcher=async(url,o)=>{
+    if(url.endsWith('/uploads'))await queue.deleteJob('102');
+    return mock.fetcher(url,o);
+  };
+  await queue.alarm();assert.ok(alarmAt>Date.now());assert.equal(mock.created.length,0);
+  alarmAt=null;queue.buffer.fetcher=mock.fetcher;
+  await queue.alarm();assert.equal(mock.created.length,3);assert.ok(alarmAt>Date.now()+10000);
+  assert.equal((await mock.api('buffer/history/102')).status,404);
+});
+test('interrupted mutation stays reserved across a restart, other channels proceed',async t=>{
+  const {queue,mock,env}=await bufferReady(t);
+  queue.buffer.save(102,{channelId:'ig',channel:'demo',mode:'now',state:'sending',updatedAt:'2026-01-01T00:00:00Z'});
+  const recovered=new VideoQueue(queue.ctx,env);
+  recovered.buffer.fetcher=mock.fetcher;recovered.telegram=queue.telegram;
+  await recovered.alarm();
+  assert.deepEqual(mock.created.map(p=>p.channelId),['tt','yt']);
+  assert.equal(recovered.buffer.result(102,'ig').state,'uncertain');
+});
+
+
+test('stable Telegram source ID deduplicates automatic publishing only, preserves inserts and rendering',async t=>{
+  const {env,queue,read}=fixture(t,pullEnv),mock=bufferFixture(queue,env);
+  const clip=(id,key,name='sample.mov')=>({date:telegramDate(),document:{file_id:'file_'+id,file_unique_id:key,file_size:100,file_name:name}});
+  const key='one_source_identity';
+  await mock.enable();
+  await hook(env,201,{...clip(201,key),caption:'/insert'});
+  await hook(env,202,clip(202,key));
+  const duplicate=await(await hook(env,203,clip(203,key,'renamed.mov'))).json();
+  assert.match(duplicate.text,/задании #202.+без повторной автоотправки/);
+  assert.equal(queue.buffer.hasJob(201),false);assert.equal(queue.buffer.hasJob(202),true);
+  assert.equal(queue.buffer.hasJob(203),false);
+  assert.equal((await read()).jobs.find(j=>j.id==='203').status,'queued');
+  await hook(env,204,clip(204,'different_source'));
+  assert.equal(queue.buffer.hasJob(204),true);
+  for(const id of [201,202,203]){
+    const claim=await(await queue.claim(true)).json();assert.equal(claim.id,id);
+    const path='/'+id+'/ready';
+    const request=new Request(root+path,{method:'POST',headers:{'X-Render-Lease':claim.lease,'Content-Type':'video/mp4','Content-Length':'3'},body:'mp4'});
+    assert.equal((await queue.renderer(request,path)).status,204);
+  }
+  await queue.alarm();
+  assert.equal(mock.created.length,3);
+  assert.equal((await read()).jobs.find(j=>j.id==='203').status,'ready');
+  await mock.api('automation',{enabled:false,confirmed:true});
+  await mock.enable();
+  await hook(env,205,clip(205,key));
+  assert.equal(queue.buffer.hasJob(205),false);
+  assert.equal(JSON.stringify(await read()).includes(key),false);
+});
+test('a Telegram source without a validated insert is never handed to Buffer',async t=>{
+  const {env,queue,read}=fixture(t,pullEnv),mock=bufferFixture(queue,env);
+  await mock.enable();
+  await hook(env,301,{date:telegramDate()});
+  assert.equal((await queue.claim(true)).status,204);
+  await queue.alarm();
+  const job=(await read()).jobs[0];
+  assert.equal(job.status,'failed');assert.match(job.error,/вставки/);
+  assert.equal(queue.buffer.hasJob(301),false);
+  assert.equal(mock.uploads.length,0);assert.equal(mock.created.length,0);
+});
+
 test('status uses existing auth without Market credentials and defaults to disconnected',async()=>{
   const env = {APP_PASSWORD:password};
   assert.equal((await status(env,'bad')).status,401);
@@ -145,7 +445,7 @@ test('pull renderer uses a separate secret, leases one job, stores private previ
   assert.equal((await get('bad')).status,401); assert.equal(await (await get(password)).text(),'fake-mp4');
 });
 
-test('pull mode: actual Python renderer through HTTP, closed MP4 preview', {skip:!process.env.VIDEO_E2E_INPUT_DIR}, async t=>{
+test('Telegram → Python FFmpeg → private MP4 → Buffer mock with one rejected channel', {skip:!process.env.VIDEO_E2E_INPUT_DIR}, async t=>{
   const {createServer}=await import('node:http');
   const {Readable}=await import('node:stream');
   const {readFile,writeFile}=await import('node:fs/promises');
@@ -156,7 +456,15 @@ test('pull mode: actual Python renderer through HTTP, closed MP4 preview', {skip
   delete env.VIDEO_PREVIEWS;
   const dir=process.env.VIDEO_E2E_INPUT_DIR;
   queue.download=async id=>new Blob([await readFile(join(dir,id==='file_1'?'demo-alpha.mov':'demo-source.mp4'))]);
-  await hook(env,1,{caption:'/insert'}); await hook(env,2);
+  const mock=bufferFixture(queue,env);
+  const accepted=mock.post;
+  let rejected=false;
+  mock.post=p=>{
+    if(p.channelId==='tt'&&!rejected){rejected=true;return Response.json({data:{createPost:{message:'Refused'}}});}
+    return accepted(p);
+  };
+  await mock.enable();
+  await hook(env,1,{caption:'/insert',date:telegramDate()}); await hook(env,2,{date:telegramDate()});
   const server=createServer(async (req,res)=>{
     try {
       const response=await worker.fetch(new Request(root+req.url,{method:req.method,headers:req.headers,...(req.method==='POST'?{body:Readable.toWeb(req),duplex:'half'}:{})}),env);
@@ -174,6 +482,14 @@ test('pull mode: actual Python renderer through HTTP, closed MP4 preview', {skip
   assert.equal(resp.status,200); const data=new Uint8Array(await resp.arrayBuffer()); assert.ok(data.length>1000);
   assert.equal(Buffer.from(data.slice(4,8)).toString(),'ftyp');
   if(process.env.VIDEO_E2E_OUTPUT) await writeFile(process.env.VIDEO_E2E_OUTPUT,data);
+  assert.equal(mock.created.length,0);
+  await queue.alarm();
+  assert.deepEqual(mock.uploads[0],data);
+  assert.deepEqual(mock.created.map(p=>p.channelId),['ig','tt','yt']);
+  queue.sql('UPDATE video_buffer_jobs SET nextAt=0 WHERE jobId=2');
+  await queue.alarm();
+  assert.deepEqual(mock.created.map(p=>p.channelId),['ig','tt','yt','tt']);
+  assert.ok((await queue.buffer.history(2)).results.every(r=>r.postId&&r.ok));
 });
 
 test('free SQLite preview storage is private, chunked, and supports range reads', async t=>{
