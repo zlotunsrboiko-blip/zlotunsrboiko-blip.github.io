@@ -305,6 +305,7 @@ window.marketingWorkspace=(()=>{
     if(a.title)info.append(h('p','mk-muted','Заголовок YouTube — '+a.title));
     if(a.enabled&&a.since)info.append(h('p','mk-muted','С '+date(a.since)));
     info.append(h('p','mk-muted','После монтажа Buffer сразу получит новые видео владельца из Telegram. Старая очередь, вставки и загрузки из кабинета исключены.'));
+    if(a.enabled)info.append(h('p','mk-muted','До готовности ролика можно отменить монтаж и отправку командой /cancel ID в боте. Подставьте номер задачи.'));
     if(!a.enabled&&(!a.text||a.channels?.length!==3)){
       b.disabled=true;info.append(h('p','mk-warn','Для включения нужны три настроенных канала и описание.'));
     }
@@ -499,8 +500,10 @@ window.marketingWorkspace=(()=>{
   }
   function meter(label,q){
     const item=h('div'),bar=h('progress');
+    const warn=q.capacity>0&&q.available*5<=q.capacity;
     bar.setAttribute('aria-label',label+' занято');bar.max=q.capacity;bar.value=q.capacity-q.available;
-    item.append(h('strong','',label),bar,h('small','','Свободно '+mb(q.available)+' из '+mb(q.capacity)));
+    const title=warn?label+' · занято '+Math.floor(100*bar.value/q.capacity)+'%':label;
+    item.append(h('strong',warn?'mk-warn':'',title),bar,h('small','','Свободно '+mb(q.available)+' из '+mb(q.capacity)));
     return item;
   }
   async function refresh(){
