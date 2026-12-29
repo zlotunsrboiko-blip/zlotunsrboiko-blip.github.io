@@ -83,6 +83,24 @@ async function digest(value) {
 }
 
 // One SQLite-backed Durable Object per bot. No sales bindings or shared cron.
+export function videoWarnings(age,upload,preview,old=0){
+  const flags=Number(age>=300000 || ((old&1)!==0 && age>60000)) |
+    storageFlag(upload,2,old) | storageFlag(preview,4,old);
+  const added=flags&~old,lines=[];
+  if(added&1)lines.push('Монтаж на ПК не отвечает больше пяти минут. Проверьте питание, интернет и задачу ZlotunVideoWorker. Повторно присылать видео не нужно.');
+  if((old&1)&&!(flags&1))lines.push('Монтаж на ПК снова доступен.');
+  for(const [bit,q,label] of [[2,upload,'Загрузки'],[4,preview,'Готовые видео']]){
+    if(added&bit)lines.push(label+' · занято '+Math.floor(100*(q.capacity-q.available)/q.capacity)+'%. Свободно '+Math.floor(q.available/1000000)+' МБ.');
+  }
+  if(added&4)lines.push('Сохраните нужные ролики и удалите только выбранные в разделе «Реклама».');
+  return {flags,lines};
+}
+function storageFlag(q,bit,old){
+  if(!q||!(q.capacity>0))return 0;
+  // Warn at 80%, re-arm below 75%.
+  return q.available*100<=q.capacity*((old&bit)?25:20)?bit:0;
+}
+
 export class VideoQueue {
   constructor(ctx, env) {
     this.ctx = ctx;
@@ -113,6 +131,7 @@ export class VideoQueue {
     this.sql('CREATE TABLE IF NOT EXISTS render_stages (id INTEGER PRIMARY KEY, stage TEXT NOT NULL, updatedAt INTEGER NOT NULL)');
     this.sql('CREATE TABLE IF NOT EXISTS direct_uploads (uploadId TEXT PRIMARY KEY, owner TEXT NOT NULL, size INTEGER NOT NULL, received INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, touchedAt INTEGER NOT NULL, jobId INTEGER NOT NULL UNIQUE)');
     this.sql('CREATE TABLE IF NOT EXISTS direct_chunks (uploadId TEXT NOT NULL, idx INTEGER NOT NULL, digest TEXT NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(uploadId,idx))');
+    this.sql('CREATE TABLE IF NOT EXISTS video_health (id INTEGER PRIMARY KEY, version TEXT NOT NULL, flags INTEGER NOT NULL)');
     this.buffer=new VideoBuffer(this);
     if (pullMode(env) && env.VIDEO_PREVIEW_STORAGE === 'sqlite') this.sqlitePreviews=new SQLitePreviewBucket(this.sql);
   }
@@ -499,8 +518,37 @@ export class VideoQueue {
     return Response.json({deleted:true,...(this.directAvailable()?{quota:this.directQuota()}:{})});
   }
 
+  previewQuota() {
+    if(!this.sqlitePreviews)return null;
+    const capacity=100000000;
+    const used=Number([...this.sql('SELECT COALESCE(SUM(size),0) AS size FROM preview_objects')][0].size);
+    return {capacity,maxFileSize:30000000,available:Math.max(0,capacity-used)};
+  }
+
+  async monitorVideo() {
+    const cfg=this.buffer.config();
+    if(!this.buffer.active(cfg))return;
+    const now=Date.now();
+    const seen=Number([...this.sql('SELECT lastSeen FROM renderer_state WHERE id=1')][0]?.lastSeen||0);
+    const previous=[...this.sql('SELECT version,flags FROM video_health WHERE id=1')][0];
+    const old=previous?.version===String(cfg.version)?previous.flags:0;
+    const next=videoWarnings(now-Math.max(seen,cfg.sinceMs),this.directAvailable()?this.directQuota():null,this.previewQuota(),old);
+    if(next.flags===old)return;
+    // Record the edge before network I/O. An ambiguous timeout must not spam the owner.
+    this.sql('INSERT OR REPLACE INTO video_health(id,version,flags) VALUES(1,?,?)',String(cfg.version),next.flags);
+    if(!next.lines.length)return;
+    // The local poller may be offline. Only message the sole active owner, never a guest.
+    try {
+      await this.telegram('sendMessage',{chat_id:cfg.owner,text:next.lines.join('\n')});
+    } catch {console.warn('Video health notification was not confirmed');}
+  }
+
   async fetch(req) {
     const path = new URL(req.url).pathname;
+    if(path==='/health'&&req.method==='POST'){
+      await this.monitorVideo();
+      return new Response(null,{status:204});
+    }
     const remove=/^\/jobs\/(\d{1,16})\/delete$/.exec(path);
     if(remove)return req.method==='POST'?this.deleteJob(remove[1]):new Response(null,{status:405});
     if(path.startsWith('/buffer/'))return this.buffer.route(req,path);
@@ -521,8 +569,7 @@ export class VideoQueue {
       const insert=[...this.sql(`SELECT COALESCE(u.name,c.name,'Рекламная вставка') AS name,u.size AS size FROM inserts i LEFT JOIN direct_uploads u ON i.file='upload:'||u.uploadId AND u.owner=i.owner LEFT JOIN clips c ON c.owner=i.owner AND c.message=i.message AND c.isInsert=1 WHERE i.owner IN (${slots}) LIMIT 1`,...ids)][0];
       const insertConfigured=!!insert;
       const directUpload=this.directAvailable();if(directUpload)this.cleanupDirect();
-      const previewQuota=this.sqlitePreviews?{capacity:100000000,maxFileSize:30000000,
-        available:Math.max(0,100000000-[...this.sql('SELECT COALESCE(SUM(size),0) AS size FROM preview_objects')][0].size)}:null;
+      const previewQuota=this.previewQuota();
       return Response.json({connected:true,canPair:false,automation:this.buffer.info(),previewQuota,rendererOnline:Date.now()-Number([...this.sql('SELECT lastSeen FROM renderer_state WHERE id=1')][0]?.lastSeen||0)<60000,insertConfigured,insert:insert||null,jobs,directUpload,...(directUpload?{quota:this.directQuota()}:{}),...(telegramPollMode(this.env)?{pollerReady:this.pollReady(),transport:this.bridgeMode()}:{})});
     }
     if (req.method!=='POST') return new Response(null,{status:405});
