@@ -19,6 +19,15 @@ function queue(env) {
   return env.VIDEO_QUEUE.getByName('telegram-' + bot[1]);
 }
 
+// Reuse existing cron without gating orders or inventory on Telegram availability.
+export async function checkVideoHealth(env) {
+  if(!pullMode(env)||!telegramPollMode(env))return;
+  const service=queue(env);
+  if(!service)return;
+  const r=await service.fetch('https://video/health',{method:'POST'});
+  if(!r.ok)throw Error('Video health check failed');
+}
+
 export async function marketingStatus(env) {
   const service = queue(env);
   if (!service) return {connected:false, insertConfigured:false, jobs:[]};
