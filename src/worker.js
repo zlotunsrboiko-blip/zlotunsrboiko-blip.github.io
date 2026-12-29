@@ -1,10 +1,13 @@
 export {VideoQueue} from './video-queue.js';
-import {videoWebhook, videoRenderer, videoTelegramPoll} from './marketing.js';
+import {videoWebhook, videoRenderer, videoTelegramPoll, checkVideoHealth} from './marketing.js';
 import {handleApi, securityHeaders, equalSecret, body, ApiError} from './api.js';
 import {runAutomation} from './automation.js';
 import {runStockSync} from './stock-sync.js';
 export default {
-  async scheduled(event,env,ctx){ctx.waitUntil((async()=>{await runAutomation({...env,REQUIRE_PASSWORD:'true'});await runStockSync(env);})());},
+  async scheduled(event,env,ctx){
+    ctx.waitUntil(checkVideoHealth(env).catch(()=>console.warn('Video health check unavailable')));
+    ctx.waitUntil((async()=>{await runAutomation({...env,REQUIRE_PASSWORD:'true'});await runStockSync(env);})());
+  },
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path.startsWith('/internal/telegram-poll/')) {
